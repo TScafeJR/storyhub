@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.1 (2026-12-04)
+
+- Maintenance release.
+
 ## 0.9.0 (2026-12-04)
 
 - Multi-agent fixes: per-branch previews, no lost joins on macOS, concurrent storyhub on
