@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { loadPreviewOrConfigFile, normalizeStories } from 'storybook/internal/common';
 import type { InlineConfig, ViteDevServer } from 'vite';
 import type { Configuration } from 'webpack';
-import type { StoryHub } from './core/state.js';
+import type { GraphVersion, InternalBranch, StoryHub } from './core/state.js';
 import type { BranchSummary } from './core/types.js';
 import { isNodeModules, realpath, relInside } from './core/paths.js';
 import { isSelected, readSelection, type SelectionOptions } from './core/selection.js';
@@ -194,11 +194,46 @@ async function hubIndex(options: PresetOptions): Promise<StoryIndex> {
     return generator.getIndex();
 }
 
-async function branchIndex(options: PresetOptions, id: string): Promise<StoryIndex | null> {
+/** The story index of branch `id`, from `version` when the caller pinned one (else the current one). */
+async function branchIndex(options: PresetOptions, id: string, pinned?: GraphVersion): Promise<StoryIndex | null> {
     const hub = await session(options.configDir).hub.promise;
-    const branch = hub.branches.get(id);
+    const branch = (pinned ?? hub.snapshot()).branches.get(id);
     if (!branch) return null;
-    return buildBranchIndex(await indexContext(options), branch, await hubIndex(options));
+    const [ctx, hubIdx] = await Promise.all([indexContext(options), hubIndex(options)]);
+    // a branch state never changes (a refresh makes a new one) and Storybook hands out a new hub
+    // index when it changes, so the pair identifies the result: every iframe reload asks for it
+    const hit = branchIndexes.get(branch);
+    if (hit && hit.hubIdx === hubIdx && hit.ctx === ctx) return hit.index;
+    const index = buildBranchIndex(ctx, branch, hubIdx);
+    branchIndexes.set(branch, { hubIdx, ctx, index });
+    index.catch(() => branchIndexes.delete(branch));
+    return index;
+}
+const branchIndexes = new WeakMap<InternalBranch, { hubIdx: StoryIndex; ctx: IndexContext; index: Promise<StoryIndex> }>();
+
+/**
+ * Storybook's iframe.html, as served at the root. Every branch iframe uses the same page, and
+ * building it costs Storybook a round of preset calls and module resolution, so when many
+ * iframes reload at once they share one copy. It is refetched after a short while, so edits to
+ * preview-head.html and the like still show on the next load.
+ */
+let iframePage: { at: number; page: Promise<{ status: number; html: string }> } | null = null;
+const IFRAME_TTL_MS = 2000;
+function upstreamIframe(options: PresetOptions, search: string): Promise<{ status: number; html: string }> {
+    if (iframePage && performance.now() - iframePage.at < IFRAME_TTL_MS) return iframePage.page;
+    const page = fetch(`${selfOrigin(options)}/iframe.html${search}`).then(async r => ({ status: r.status, html: await r.text() }));
+    const entry = { at: performance.now(), page };
+    iframePage = entry;
+    // only successful pages are shared
+    void page.then(
+        p => {
+            if (p.status !== 200 && iframePage === entry) iframePage = null;
+        },
+        () => {
+            if (iframePage === entry) iframePage = null;
+        }
+    );
+    return page;
 }
 
 /** Origin for URLs handed to the browser or an agent. Only used after the Host header passed the guard. */
@@ -255,7 +290,7 @@ export const experimental_devServer = async (app: App, options: PresetOptions) =
     const mcp = createMcpHandler({
         getHub: () => s.hub.promise,
         getHubIndex: () => hubIndex(options),
-        getBranchIndex: id => branchIndex(options, id),
+        getBranchIndex: (id, pinned) => branchIndex(options, id, pinned),
         origin: req => originOf(options, req),
         version,
         refBase: REF_BASE,
@@ -285,7 +320,8 @@ export const experimental_devServer = async (app: App, options: PresetOptions) =
             }
             if (rest === 'branches.json') {
                 const hub = await s.hub.promise;
-                return sendJson(res, 200, { branches: hub.summaries() satisfies BranchSummary[] });
+                const graph = hub.snapshot();
+                return sendJson(res, 200, { version: graph.id, branches: hub.summaries(graph) satisfies BranchSummary[] });
             }
             const slash = rest.indexOf('/');
             const id = slash === -1 ? rest : rest.slice(0, slash);
@@ -298,8 +334,8 @@ export const experimental_devServer = async (app: App, options: PresetOptions) =
             if (file === 'iframe.html') {
                 if (!(await s.hub.promise).branches.has(id)) return sendJson(res, 404, { error: `unknown branch ${id}` });
                 // same preview bundle as the hub; only the URL (and so ./index.json) differs
-                const upstream = await fetch(`${selfOrigin(options)}/iframe.html${url.search}`);
-                const html = (await upstream.text()).replace('</head>', `${reloadSnippet(id)}</head>`);
+                const upstream = await upstreamIframe(options, url.search);
+                const html = upstream.html.replace('</head>', `${reloadSnippet(id)}</head>`);
                 res.writeHead(upstream.status, { 'Content-Type': 'text/html', 'Cache-Control': 'no-store' });
                 return res.end(html);
             }

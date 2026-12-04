@@ -14,5 +14,5 @@
     "no-underscore-dangle": ["error", { "allow": ["__id", "_meta"] }]
   },
   "env": { "node": true, "browser": true, "es2024": true },
-  "ignorePatterns": ["dist", "node_modules", "test/.cache"]
+  "ignorePatterns": ["dist", "node_modules", "test/.cache", ".swarm"]
 }

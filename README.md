@@ -220,6 +220,34 @@ For each branch that's turned on, storyhub:
 
 Edits in a worktree hot-reload in its section, and adding stories, changing imports or turning a branch on or off updates the sidebar live.
 
+## Many agents at once
+
+storyhub is built to keep up when dozens of agents work in their own worktrees at the same time:
+
+- It watches worktrees itself, with one recursive watch per worktree on macOS and Windows and one per directory on Linux, so Vite never watches them file by file. An edit in a worktree also doesn't set off Storybook's git rescan.
+- It works out what an edit changed without starting git. It hashes the saved file and compares the result with the merge base, reads branch heads straight from `.git`, and recognizes a plain commit as one that changes nothing on screen. Git runs only when the repo's shape changes, such as a worktree being added or removed or the main branch moving.
+- Each branch updates as soon as it's ready, so one busy branch doesn't hold back the rest. When a worktree goes away, its modules are dropped from Vite's module graph too.
+
+Measured with `pnpm swarm bench` (see [benchmarks/](benchmarks)): 50 agents each make 10 edits and commits in 1.5-second windows, with their stories open in a browser. The figures are medians of 3 runs on a 6-core laptop:
+
+| 50 agents | 0.7.0 | now |
+|---|---|---|
+| save to graph, p95 | 92 s | 4.2 s |
+| save to screen, p95 | 105 s, with 353 edits never shown | 20 s |
+| dev server event-loop delay, p99 | 1.8 s | 0.2 s |
+| peak memory | 1,418 MB | 533 MB |
+| JS heap kept after the agents leave | 297 MB | 20 MB |
+| git processes per edit started by storyhub | 1.1 | 0.1 |
+| file watches | 14,898 | 353 |
+
+With 5 agents, saves reach the graph in 179 ms p95.
+
+Storybook 10's own change detection runs several git commands every time a commit lands in any worktree. With many agents committing, it ends up starting most of the git processes that remain. If you don't use its change badges or review workflow, you can turn it off in `.storybook/main.ts`:
+
+```ts
+features: { changeDetection: false },
+```
+
 ## Notes on branch titles
 
 A branch's title in the sidebar can carry a short note when something about the branch is worth knowing:

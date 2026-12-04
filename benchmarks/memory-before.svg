@@ -1,0 +1,111 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 636" width="760" height="636" role="img" aria-labelledby="t d">
+<title id="t">Dev server memory before the git and watcher work</title>
+<style>
+  .bg { fill: #ffffff } .ink { fill: #191919 } .ink2 { fill: #666666 }
+  .grid { stroke: #e7e7e7 } .axis { stroke: #c2c2c2 }
+  .s0 { fill: #257de0 } .s1 { fill: #f47230 } .s2 { fill: #00b894 }
+  .ring { stroke: #ffffff }
+  text { font-family: ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif }
+  @media (prefers-color-scheme: dark) {
+    .bg { fill: #191919 } .ink { fill: #efefef } .ink2 { fill: #9c9c9c }
+    .grid { stroke: #303030 } .axis { stroke: #474747 }
+    .s0 { fill: #338ced } .s1 { fill: #e76624 } .s2 { fill: #00a888 }
+    .ring { stroke: #191919 }
+  }
+</style>
+<rect class="bg" x="0" y="0" width="760" height="636" rx="8"/>
+<text class="ink" x="16" y="30" font-size="17" font-weight="600">Dev server memory before the git and watcher work</text>
+<text class="ink2" x="16" y="50" font-size="12">windowed schedule · process memory = physical footprint · Intel(R) Core(TM) i7-9750H CPU @ 2.60GHz · darwin 25.6.0 · Node v22.22.0</text>
+<rect class="s0" x="16" y="64" width="12" height="12" rx="3"/>
+<text class="ink2" x="34" y="74" font-size="12">5 agents (3 runs)</text>
+<rect class="s1" x="168.2" y="64" width="12" height="12" rx="3"/>
+<text class="ink2" x="186.2" y="74" font-size="12">20 agents (3 runs)</text>
+<rect class="s2" x="327" y="64" width="12" height="12" rx="3"/>
+<text class="ink2" x="345" y="74" font-size="12">50 agents (3 runs)</text>
+<text class="ink" x="16" y="100" font-size="13" font-weight="600">Process memory (MB)</text>
+<line class="axis" x1="56" x2="736" y1="296.0" y2="296.0" stroke-width="1"/>
+<text class="ink2" x="48" y="300.0" font-size="11" text-anchor="end">0</text>
+<line class="grid" x1="56" x2="736" y1="236.7" y2="236.7" stroke-width="1"/>
+<text class="ink2" x="48" y="240.7" font-size="11" text-anchor="end">200</text>
+<line class="grid" x1="56" x2="736" y1="177.3" y2="177.3" stroke-width="1"/>
+<text class="ink2" x="48" y="181.3" font-size="11" text-anchor="end">400</text>
+<line class="grid" x1="56" x2="736" y1="118.0" y2="118.0" stroke-width="1"/>
+<text class="ink2" x="48" y="122.0" font-size="11" text-anchor="end">600</text>
+<path class="s0" d="M86.0,296 V205.1 Q86.0,201.1 90.0,201.1 H106.0 Q110.0,201.1 110.0,205.1 V296 Z"><title>5 agents, idle: 320.1 MB</title></path>
+<text class="ink2" x="98.0" y="197.1" font-size="9.5" text-anchor="middle">320</text>
+<path class="s1" d="M112.0,296 V205.9 Q112.0,201.9 116.0,201.9 H132.0 Q136.0,201.9 136.0,205.9 V296 Z"><title>20 agents, idle: 317.1 MB</title></path>
+<text class="ink2" x="124.0" y="197.9" font-size="9.5" text-anchor="middle">317</text>
+<path class="s2" d="M138.0,296 V206.4 Q138.0,202.4 142.0,202.4 H158.0 Q162.0,202.4 162.0,206.4 V296 Z"><title>50 agents, idle: 315.5 MB</title></path>
+<text class="ink2" x="150.0" y="198.4" font-size="9.5" text-anchor="middle">316</text>
+<text class="ink2" x="124.0" y="312" font-size="11" text-anchor="middle">idle</text>
+<path class="s0" d="M222.0,296 V185.9 Q222.0,181.9 226.0,181.9 H242.0 Q246.0,181.9 246.0,185.9 V296 Z"><title>5 agents, peak (work): 384.5 MB</title></path>
+<text class="ink2" x="234.0" y="177.9" font-size="9.5" text-anchor="middle">385</text>
+<path class="s1" d="M248.0,296 V183.6 Q248.0,179.6 252.0,179.6 H268.0 Q272.0,179.6 272.0,183.6 V296 Z"><title>20 agents, peak (work): 392.3 MB</title></path>
+<text class="ink2" x="260.0" y="175.6" font-size="9.5" text-anchor="middle">392</text>
+<path class="s2" d="M274.0,296 V165.7 Q274.0,161.7 278.0,161.7 H294.0 Q298.0,161.7 298.0,165.7 V296 Z"><title>50 agents, peak (work): 452.6 MB</title></path>
+<text class="ink2" x="286.0" y="157.7" font-size="9.5" text-anchor="middle">453</text>
+<text class="ink2" x="260.0" y="312" font-size="11" text-anchor="middle">peak (work)</text>
+<path class="s0" d="M358.0,296 V211.6 Q358.0,207.6 362.0,207.6 H378.0 Q382.0,207.6 382.0,211.6 V296 Z"><title>5 agents, settled: 298.0 MB</title></path>
+<text class="ink2" x="370.0" y="203.6" font-size="9.5" text-anchor="middle">298</text>
+<path class="s1" d="M384.0,296 V200.1 Q384.0,196.1 388.0,196.1 H404.0 Q408.0,196.1 408.0,200.1 V296 Z"><title>20 agents, settled: 336.8 MB</title></path>
+<text class="ink2" x="396.0" y="192.1" font-size="9.5" text-anchor="middle">337</text>
+<path class="s2" d="M410.0,296 V176.9 Q410.0,172.9 414.0,172.9 H430.0 Q434.0,172.9 434.0,176.9 V296 Z"><title>50 agents, settled: 414.9 MB</title></path>
+<text class="ink2" x="422.0" y="168.9" font-size="9.5" text-anchor="middle">415</text>
+<text class="ink2" x="396.0" y="312" font-size="11" text-anchor="middle">settled</text>
+<path class="s0" d="M494.0,296 V207.4 Q494.0,203.4 498.0,203.4 H514.0 Q518.0,203.4 518.0,207.4 V296 Z"><title>5 agents, stories open: 312.3 MB</title></path>
+<text class="ink2" x="506.0" y="199.4" font-size="9.5" text-anchor="middle">312</text>
+<path class="s1" d="M520.0,296 V191.8 Q520.0,187.8 524.0,187.8 H540.0 Q544.0,187.8 544.0,191.8 V296 Z"><title>20 agents, stories open: 364.8 MB</title></path>
+<text class="ink2" x="532.0" y="183.8" font-size="9.5" text-anchor="middle">365</text>
+<path class="s2" d="M546.0,296 V175.9 Q546.0,171.9 550.0,171.9 H566.0 Q570.0,171.9 570.0,175.9 V296 Z"><title>50 agents, stories open: 418.3 MB</title></path>
+<text class="ink2" x="558.0" y="167.9" font-size="9.5" text-anchor="middle">418</text>
+<text class="ink2" x="532.0" y="312" font-size="11" text-anchor="middle">stories open</text>
+<path class="s0" d="M630.0,296 V210.2 Q630.0,206.2 634.0,206.2 H650.0 Q654.0,206.2 654.0,210.2 V296 Z"><title>5 agents, after leave: 302.8 MB</title></path>
+<text class="ink2" x="642.0" y="202.2" font-size="9.5" text-anchor="middle">303</text>
+<path class="s1" d="M656.0,296 V183.3 Q656.0,179.3 660.0,179.3 H676.0 Q680.0,179.3 680.0,183.3 V296 Z"><title>20 agents, after leave: 393.4 MB</title></path>
+<text class="ink2" x="668.0" y="175.3" font-size="9.5" text-anchor="middle">393</text>
+<path class="s2" d="M682.0,296 V141.0 Q682.0,137.0 686.0,137.0 H702.0 Q706.0,137.0 706.0,141.0 V296 Z"><title>50 agents, after leave: 535.8 MB</title></path>
+<text class="ink2" x="694.0" y="133.0" font-size="9.5" text-anchor="middle">536</text>
+<text class="ink2" x="668.0" y="312" font-size="11" text-anchor="middle">after leave</text>
+<text class="ink" x="16" y="374" font-size="13" font-weight="600">Live JS heap after GC (MB)</text>
+<line class="axis" x1="56" x2="736" y1="570.0" y2="570.0" stroke-width="1"/>
+<text class="ink2" x="48" y="574.0" font-size="11" text-anchor="end">0</text>
+<line class="grid" x1="56" x2="736" y1="534.4" y2="534.4" stroke-width="1"/>
+<text class="ink2" x="48" y="538.4" font-size="11" text-anchor="end">25</text>
+<line class="grid" x1="56" x2="736" y1="498.8" y2="498.8" stroke-width="1"/>
+<text class="ink2" x="48" y="502.8" font-size="11" text-anchor="end">50</text>
+<line class="grid" x1="56" x2="736" y1="463.2" y2="463.2" stroke-width="1"/>
+<text class="ink2" x="48" y="467.2" font-size="11" text-anchor="end">75</text>
+<line class="grid" x1="56" x2="736" y1="427.6" y2="427.6" stroke-width="1"/>
+<text class="ink2" x="48" y="431.6" font-size="11" text-anchor="end">100</text>
+<line class="grid" x1="56" x2="736" y1="392.0" y2="392.0" stroke-width="1"/>
+<text class="ink2" x="48" y="396.0" font-size="11" text-anchor="end">125</text>
+<path class="s0" d="M103.0,570 V444.4 Q103.0,440.4 107.0,440.4 H123.0 Q127.0,440.4 127.0,444.4 V570 Z"><title>5 agents, idle: 91.0 MB</title></path>
+<text class="ink2" x="115.0" y="436.4" font-size="9.5" text-anchor="middle">91.0</text>
+<path class="s1" d="M129.0,570 V444.4 Q129.0,440.4 133.0,440.4 H149.0 Q153.0,440.4 153.0,444.4 V570 Z"><title>20 agents, idle: 91.0 MB</title></path>
+<text class="ink2" x="141.0" y="436.4" font-size="9.5" text-anchor="middle">91.0</text>
+<path class="s2" d="M155.0,570 V444.4 Q155.0,440.4 159.0,440.4 H175.0 Q179.0,440.4 179.0,444.4 V570 Z"><title>50 agents, idle: 91.0 MB</title></path>
+<text class="ink2" x="167.0" y="436.4" font-size="9.5" text-anchor="middle">91.0</text>
+<text class="ink2" x="141.0" y="586" font-size="11" text-anchor="middle">idle</text>
+<path class="s0" d="M273.0,570 V441.5 Q273.0,437.5 277.0,437.5 H293.0 Q297.0,437.5 297.0,441.5 V570 Z"><title>5 agents, settled: 93.0 MB</title></path>
+<text class="ink2" x="285.0" y="433.5" font-size="9.5" text-anchor="middle">93.0</text>
+<path class="s1" d="M299.0,570 V433.5 Q299.0,429.5 303.0,429.5 H319.0 Q323.0,429.5 323.0,433.5 V570 Z"><title>20 agents, settled: 98.7 MB</title></path>
+<text class="ink2" x="311.0" y="425.5" font-size="9.5" text-anchor="middle">98.7</text>
+<path class="s2" d="M325.0,570 V415.0 Q325.0,411.0 329.0,411.0 H345.0 Q349.0,411.0 349.0,415.0 V570 Z"><title>50 agents, settled: 111.6 MB</title></path>
+<text class="ink2" x="337.0" y="407.0" font-size="9.5" text-anchor="middle">112</text>
+<text class="ink2" x="311.0" y="586" font-size="11" text-anchor="middle">settled</text>
+<path class="s0" d="M443.0,570 V444.3 Q443.0,440.3 447.0,440.3 H463.0 Q467.0,440.3 467.0,444.3 V570 Z"><title>5 agents, stories open: 91.1 MB</title></path>
+<text class="ink2" x="455.0" y="436.3" font-size="9.5" text-anchor="middle">91.1</text>
+<path class="s1" d="M469.0,570 V424.1 Q469.0,420.1 473.0,420.1 H489.0 Q493.0,420.1 493.0,424.1 V570 Z"><title>20 agents, stories open: 105.2 MB</title></path>
+<text class="ink2" x="481.0" y="416.1" font-size="9.5" text-anchor="middle">105</text>
+<path class="s2" d="M495.0,570 V406.4 Q495.0,402.4 499.0,402.4 H515.0 Q519.0,402.4 519.0,406.4 V570 Z"><title>50 agents, stories open: 117.7 MB</title></path>
+<text class="ink2" x="507.0" y="398.4" font-size="9.5" text-anchor="middle">118</text>
+<text class="ink2" x="481.0" y="586" font-size="11" text-anchor="middle">stories open</text>
+<path class="s0" d="M613.0,570 V462.4 Q613.0,458.4 617.0,458.4 H633.0 Q637.0,458.4 637.0,462.4 V570 Z"><title>5 agents, after leave: 78.4 MB</title></path>
+<text class="ink2" x="625.0" y="454.4" font-size="9.5" text-anchor="middle">78.4</text>
+<path class="s1" d="M639.0,570 V445.1 Q639.0,441.1 643.0,441.1 H659.0 Q663.0,441.1 663.0,445.1 V570 Z"><title>20 agents, after leave: 90.5 MB</title></path>
+<text class="ink2" x="651.0" y="437.1" font-size="9.5" text-anchor="middle">90.5</text>
+<path class="s2" d="M665.0,570 V433.3 Q665.0,429.3 669.0,429.3 H685.0 Q689.0,429.3 689.0,433.3 V570 Z"><title>50 agents, after leave: 98.8 MB</title></path>
+<text class="ink2" x="677.0" y="425.3" font-size="9.5" text-anchor="middle">98.8</text>
+<text class="ink2" x="651.0" y="586" font-size="11" text-anchor="middle">after leave</text>
+<desc id="d">Process memory (MB), idle, 5 agents: 320.1; Process memory (MB), idle, 20 agents: 317.1; Process memory (MB), idle, 50 agents: 315.5; Process memory (MB), peak (work), 5 agents: 384.5; Process memory (MB), peak (work), 20 agents: 392.3; Process memory (MB), peak (work), 50 agents: 452.6; Process memory (MB), settled, 5 agents: 298.0; Process memory (MB), settled, 20 agents: 336.8; Process memory (MB), settled, 50 agents: 414.9; Process memory (MB), stories open, 5 agents: 312.3; Process memory (MB), stories open, 20 agents: 364.8; Process memory (MB), stories open, 50 agents: 418.3; Process memory (MB), after leave, 5 agents: 302.8; Process memory (MB), after leave, 20 agents: 393.4; Process memory (MB), after leave, 50 agents: 535.8; Live JS heap after GC (MB), idle, 5 agents: 91.0; Live JS heap after GC (MB), idle, 20 agents: 91.0; Live JS heap after GC (MB), idle, 50 agents: 91.0; Live JS heap after GC (MB), settled, 5 agents: 93.0; Live JS heap after GC (MB), settled, 20 agents: 98.7; Live JS heap after GC (MB), settled, 50 agents: 111.6; Live JS heap after GC (MB), stories open, 5 agents: 91.1; Live JS heap after GC (MB), stories open, 20 agents: 105.2; Live JS heap after GC (MB), stories open, 50 agents: 117.7; Live JS heap after GC (MB), after leave, 5 agents: 78.4; Live JS heap after GC (MB), after leave, 20 agents: 90.5; Live JS heap after GC (MB), after leave, 50 agents: 98.8</desc>
+</svg>

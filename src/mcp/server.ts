@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { StoryHub } from '../core/state.js';
 import type { StoryIndex } from '../server/branchIndex.js';
+import type { GraphVersion } from '../core/state.js';
 import { refusal, type AllowedHosts } from '../server/guard.js';
 import { formatOutcomes, previewUrl, resolveStories, testInBrowser, type ResolvedStory, type StoryContext, type StoryInput, type Unresolved } from './stories.js';
 import { upstreamFor, type UpstreamInfo, type UpstreamMcp, type UpstreamTool } from './upstream.js';
@@ -17,7 +18,8 @@ import { upstreamFor, type UpstreamInfo, type UpstreamMcp, type UpstreamTool } f
 export interface McpDeps {
     getHub: () => Promise<StoryHub>;
     getHubIndex: () => Promise<StoryIndex>;
-    getBranchIndex: (branchId: string) => Promise<StoryIndex | null>;
+    /** A branch's story index; pass the version the caller is reading, so both agree. */
+    getBranchIndex: (branchId: string, version?: GraphVersion) => Promise<StoryIndex | null>;
     /** Absolute origin agents should open URLs on, e.g. http://localhost:6006 */
     origin: (req: IncomingMessage) => string;
     version: string;
@@ -115,7 +117,9 @@ const iframeUrl = (origin: string, base: string, storyId: string) => `${origin}$
 
 async function storyContext(deps: McpDeps, origin: string): Promise<StoryContext> {
     const [hub, hubIndex] = await Promise.all([deps.getHub(), deps.getHubIndex()]);
-    return { hub, hubIndex, branchIndex: deps.getBranchIndex, origin, refBase: deps.refBase ?? hub.refBase };
+    // one version for the whole request: branches can come and go while it awaits
+    const version = hub.snapshot();
+    return { hub, version, hubIndex, branchIndex: id => deps.getBranchIndex(id, version), origin, refBase: deps.refBase ?? hub.refBase };
 }
 
 const isResolved = (r: ResolvedStory | Unresolved): r is ResolvedStory => 'storyId' in r;
@@ -178,7 +182,7 @@ function testTool(deps: McpDeps, up: Upstream): Tool {
             let resolved: Array<ResolvedStory | Unresolved>;
             if (inputs?.length) resolved = await resolveStories(ctx, inputs, args.branch);
             else if (args.branch) {
-                const index = ctx.hub.branches.has(args.branch) ? await ctx.branchIndex(args.branch) : null;
+                const index = ctx.version.branches.has(args.branch) ? await ctx.branchIndex(args.branch) : null;
                 resolved = index
                     ? await resolveStories(ctx, Object.values(index.entries).filter(e => e.type === 'story').map(e => ({ storyId: e.id })), args.branch)
                     : await resolveStories(ctx, [{ storyId: '(all)' }], args.branch);
@@ -228,8 +232,9 @@ function tools(deps: McpDeps, up: Upstream): Tool[] {
             inputSchema: { type: 'object', properties: {}, required: [], additionalProperties: false },
             run: async (_args, origin) => {
                 const hub = await deps.getHub();
-                const branches = hub.summaries().map(s => ({ ...s, refUrl: `${origin}${s.refUrl}`, driftHelp: s.drift.map(d => DRIFT_HELP[d]) }));
-                return json({ hubRoot: hub.root, hubStoryFiles: hub.hubStories.length, branches });
+                const version = hub.snapshot();
+                const branches = hub.summaries(version).map(s => ({ ...s, refUrl: `${origin}${s.refUrl}`, driftHelp: s.drift.map(d => DRIFT_HELP[d]) }));
+                return json({ hubRoot: hub.root, version: version.id, hubStoryFiles: version.hubStories.length, branches });
             }
         },
         {
@@ -262,13 +267,14 @@ function tools(deps: McpDeps, up: Upstream): Tool[] {
             run: async (args, origin) => {
                 const branch = String(args.branch);
                 const hub = await deps.getHub();
-                const b = hub.branches.get(branch);
-                if (!b) return fail(`Unknown branch "${branch}". Known: ${[...hub.branches.keys()].join(', ') || '(none)'}`);
-                const index = await deps.getBranchIndex(branch);
+                const version = hub.snapshot();
+                const b = version.branches.get(branch);
+                if (!b) return fail(`Unknown branch "${branch}". Known: ${[...version.branches.keys()].join(', ') || '(none)'}`);
+                const index = await deps.getBranchIndex(branch, version);
                 const base = `${hub.refBase}/${branch}`;
                 const affected = b.affectedStories.map(file => ({
                     file,
-                    reason: hub.reason(branch, file),
+                    reason: hub.reason(branch, file, version),
                     stories: Object.values(index?.entries ?? {})
                         .filter(e => e.type === 'story' && e.importPath.endsWith(`/${file}`))
                         .map(e => ({ id: e.id, title: e.title, name: e.name, managerUrl: managerUrl(origin, branch, e.id), iframeUrl: iframeUrl(origin, base, e.id) }))
@@ -296,16 +302,17 @@ function tools(deps: McpDeps, up: Upstream): Tool[] {
             run: async (args, origin) => {
                 const storyId = String(args.storyId);
                 const hub = await deps.getHub();
+                const version = hub.snapshot();
                 const hubEntry = (await deps.getHubIndex()).entries[storyId];
                 const variants = [];
-                for (const b of hub.branches.values()) {
-                    const entry = (await deps.getBranchIndex(b.worktree.id))?.entries[storyId];
+                for (const b of version.branches.values()) {
+                    const entry = (await deps.getBranchIndex(b.worktree.id, version))?.entries[storyId];
                     if (!entry) continue;
                     const file = b.affectedStories.find(f => entry.importPath.endsWith(`/${f}`));
                     variants.push({
                         branch: b.worktree.id,
                         drift: b.drift,
-                        reason: file ? hub.reason(b.worktree.id, file) : null,
+                        reason: file ? hub.reason(b.worktree.id, file, version) : null,
                         managerUrl: managerUrl(origin, b.worktree.id, storyId),
                         iframeUrl: iframeUrl(origin, `${hub.refBase}/${b.worktree.id}`, storyId)
                     });

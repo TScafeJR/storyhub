@@ -39,6 +39,26 @@ describe('Tailwind helpers', () => {
         ]);
     });
 
+    it('with the branches’ changed files, adds only those, where the hub stylesheet would scan them', () => {
+        const css = `@import "tailwindcss";\n@source "../../shared/**/*.tsx";`;
+        const changed = [
+            { worktree: '/wt/b', rel: 'app/src/Card.tsx' },
+            { worktree: '/wt/a', rel: 'app/src/Button.tsx' },
+            // under an explicit @source glob's static part
+            { worktree: '/wt/a', rel: 'shared/Icon.tsx' },
+            // outside both the detection root (app) and the @source paths: Tailwind never scans it
+            { worktree: '/wt/a', rel: 'docs/notes.md' }
+        ];
+        expect(worktreeSources(css, '/repo/app/src/index.css', { ...opts, changed }).trim().split('\n')).toEqual([
+            '@source "/wt/a/app/src/Button.tsx";',
+            '@source "/wt/a/shared/Icon.tsx";',
+            '@source "/wt/b/app/src/Card.tsx";'
+        ]);
+        // branches on, but none changes a file yet: nothing to add
+        expect(worktreeSources(css, '/repo/app/src/index.css', { ...opts, changed: [] })).toBe('');
+        expect(worktreeSources(`@import 'tailwindcss' source(none);`, '/repo/app/src/index.css', { ...opts, changed })).toBe('');
+    });
+
     it('follows source("dir") and source(none) on the Tailwind import', () => {
         expect(worktreeSources(`@import "tailwindcss" source("../lib");`, '/repo/app/src/index.css', opts)).toContain('@source "/wt/a/app/lib";');
         expect(worktreeSources(`@import 'tailwindcss' source(none);`, '/repo/app/src/index.css', opts)).toBe('');

@@ -44,6 +44,13 @@ const depsManifests = {
         '@storybook/addon-webpack5-compiler-swc': '4.0.3',
         '@swc/core': '1.16.21',
         webpack: libPkg.devDependencies.webpack
+    },
+    // the agent-swarm benchmark project (bench/swarm): Vite plus Tailwind 4, like the pilot app
+    swarm: {
+        '@storybook/react-vite': libPkg.devDependencies.storybook,
+        vite: libPkg.devDependencies.vite,
+        tailwindcss: libPkg.devDependencies.tailwindcss,
+        '@tailwindcss/vite': libPkg.devDependencies['@tailwindcss/vite']
     }
 };
 const manifestFor = builder => ({ name: `storyhub-fixture-deps-${builder}`, private: true, type: 'module', dependencies: { ...common, ...depsManifests[builder] } });
@@ -73,12 +80,12 @@ const cloneDir = (from, to) => {
 };
 
 /** Copies the built library into a fixture's node_modules the way a tarball install would. */
-export function installLibrary(hubRoot) {
-    if (!existsSync(join(libRoot, 'dist'))) throw new Error('storyhub is not built; run `pnpm build` first');
+export function installLibrary(hubRoot, from = libRoot) {
+    if (!existsSync(join(from, 'dist'))) throw new Error(`storyhub is not built in ${from}; run \`pnpm build\` first`);
     const target = join(hubRoot, 'node_modules/storyhub');
     rmSync(target, { recursive: true, force: true });
     mkdirSync(target, { recursive: true });
-    for (const entry of ['package.json', 'preset.js', 'dist']) cpSync(join(libRoot, entry), join(target, entry), { recursive: true });
+    for (const entry of ['package.json', 'preset.js', 'dist']) cpSync(join(from, entry), join(target, entry), { recursive: true });
 }
 
 const hubFiles = {
@@ -300,7 +307,7 @@ export function createFixture({ dir, scenarios: only = Object.keys(scenarios), i
     return { dir, hub, worktrees };
 }
 
-export { git as runGit };
+export { git as runGit, cloneDir };
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
     const dir = resolve(process.argv.slice(2).find(a => !a.startsWith('--')) ?? join(cacheRoot, 'fixture'));

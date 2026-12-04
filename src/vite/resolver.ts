@@ -11,11 +11,14 @@ type Container = { resolveId: (id: string, importer?: string, options?: Record<s
 export function viteResolver(server: ViteDevServer): ResolveFn {
     const container: Container = ((server as unknown as { environments?: { client?: { pluginContainer?: Container } } }).environments?.client?.pluginContainer ??
         (server as unknown as { pluginContainer: Container }).pluginContainer) as Container;
-    return async (spec, importer) => {
+    const resolve: ResolveFn = async (spec, importer) => {
         const r = await container.resolveId(spec, importer, { custom: RAW_RESOLVE, ssr: false });
         if (!r || r.external) return null;
         const id = cleanId(r.id);
         if (id.startsWith('\0') || !id.startsWith('/') && !/^[a-zA-Z]:[\\/]/.test(id)) return null;
         return id;
     };
+    // resolution starts from the importer's hub twin; the worktree file plays no part in it
+    resolve.usesIssuer = false;
+    return resolve;
 }

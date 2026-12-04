@@ -1,5 +1,6 @@
+import { createHash } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { dirname, join, sep } from 'node:path';
 import { isBareSpec, isNodeModules, realpath, relInside } from './paths.js';
 import { resolveFromWorktree } from './resolve.js';
 import { getParser, loadParser } from './parser.js';
@@ -59,54 +60,128 @@ export function regexSpecs(code: string): string[] {
     return [...specs];
 }
 
-interface ParsedFile {
+interface FileStamp {
     mtimeMs: number;
     size: number;
-    specs: string[];
+    ino: number;
+    oid: string;
 }
 
-/** Parses files on demand, caching by mtime + size so repeated graph walks are cheap. */
-export class SpecCache {
-    private cache = new Map<string, ParsedFile>();
+/** The id git gives a file's content: sha1 over "blob <size>\0" and the bytes. */
+export function blobOid(content: Buffer): string {
+    return createHash('sha1').update(`blob ${content.length}\0`).update(content).digest('hex');
+}
 
-    async specs(abs: string): Promise<string[] | null> {
+/**
+ * Parses files on demand. Results are keyed by content (the file's git blob id), so a file that
+ * several worktrees share unchanged, or that an agent saves without changing, is parsed once.
+ * A stat stamp per path avoids re-reading files that have not changed since they were last seen.
+ */
+export class SpecCache {
+    private stamps = new Map<string, FileStamp>();
+    private byContent = new Map<string, string[]>();
+
+    /** The file's blob id, reading it only when its stat stamp moved. Null when it is missing. */
+    async oid(abs: string): Promise<string | null> {
+        return (await this.read(abs))?.oid ?? null;
+    }
+
+    private async read(abs: string): Promise<{ oid: string; content?: Buffer } | null> {
         let st;
         try {
             st = await stat(abs);
         } catch {
+            this.stamps.delete(abs);
             return null;
         }
-        const hit = this.cache.get(abs);
-        if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit.specs;
+        const hit = this.stamps.get(abs);
+        if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size && hit.ino === st.ino) return { oid: hit.oid };
+        let content: Buffer;
+        try {
+            content = await readFile(abs);
+        } catch {
+            this.stamps.delete(abs);
+            return null;
+        }
+        const oid = blobOid(content);
+        this.stamps.set(abs, { mtimeMs: st.mtimeMs, size: st.size, ino: st.ino, oid });
+        return { oid, content };
+    }
+
+    async specs(abs: string): Promise<string[] | null> {
+        const file = await this.read(abs);
+        if (!file) return null;
+        // the parse depends on the extension as well as the content
+        const ext = abs.slice(abs.lastIndexOf('.'));
+        const key = `${ext}\0${file.oid}`;
+        const known = this.byContent.get(key);
+        if (known) return known;
         await loadParser();
+        let content = file.content;
+        if (!content) {
+            try {
+                content = await readFile(abs);
+            } catch {
+                return null;
+            }
+        }
         let specs: string[] = [];
         try {
-            specs = extractSpecs(abs, await readFile(abs, 'utf8'));
+            specs = extractSpecs(abs, content.toString('utf8'));
         } catch {
             specs = [];
         }
-        this.cache.set(abs, { mtimeMs: st.mtimeMs, size: st.size, specs });
+        if (this.byContent.size > 50_000) this.byContent.clear();
+        this.byContent.set(key, specs);
         return specs;
     }
 
     invalidate(abs?: string): void {
-        if (abs) this.cache.delete(abs);
-        else this.cache.clear();
+        if (abs) this.stamps.delete(abs);
+        else this.stamps.clear();
+    }
+
+    /** Forgets stamps of files under `root` (a worktree that went away). */
+    forgetUnder(root: string): void {
+        for (const abs of this.stamps.keys()) if (relInside(root, abs) !== null) this.stamps.delete(abs);
     }
 }
+
+const RESOLVE_TIMEOUT_MS = 15_000;
 
 /** Caches resolutions per (importer directory, specifier, issuer directory). */
 export class ResolveCache {
     private cache = new Map<string, Promise<string | null>>();
+    /** Counters for benchmarks: lookups, cache misses, time spent in the resolver, the slowest one. */
+    stats = { calls: 0, misses: 0, ms: 0, slowest: 0 };
     constructor(private resolveFn: ResolveFn) {}
 
     resolve(spec: string, importer: string, issuer?: string): Promise<string | null> {
-        const key = `${dirname(importer)}\0${spec}\0${issuer ? dirname(issuer) : ''}`;
+        const key = `${dirname(importer)}\0${spec}\0${issuer && this.resolveFn.usesIssuer !== false ? dirname(issuer) : ''}`;
         let hit = this.cache.get(key);
+        this.stats.calls++;
         if (!hit) {
-            hit = this.resolveFn(spec, importer, issuer)
+            this.stats.misses++;
+            const t0 = performance.now();
+            const pending = this.resolveFn(spec, importer, issuer)
+                .finally(() => {
+                    const ms = performance.now() - t0;
+                    this.stats.ms += ms;
+                    if (ms > this.stats.slowest) this.stats.slowest = ms;
+                })
                 .then(r => (r ? realpath(r) : null))
                 .catch(() => null);
+            // a resolution that never settles (a stuck plugin) must not stall every later refresh:
+            // give up on it, and do not keep the answer
+            let timer: NodeJS.Timeout | undefined;
+            const timeout = new Promise<null>(res => {
+                timer = setTimeout(() => {
+                    if (this.cache.get(key) === hit) this.cache.delete(key);
+                    res(null);
+                }, RESOLVE_TIMEOUT_MS);
+                timer.unref?.();
+            });
+            hit = Promise.race([pending.finally(() => clearTimeout(timer)), timeout]);
             this.cache.set(key, hit);
         }
         return hit;
@@ -114,6 +189,18 @@ export class ResolveCache {
 
     clear(): void {
         this.cache.clear();
+    }
+
+    /**
+     * Forgets resolutions made from inside `root` (a worktree), and any that resolved a spec
+     * pointing into it. A file appearing or disappearing in one worktree can change only those.
+     */
+    clearUnder(root: string): void {
+        const prefix = root.endsWith(sep) ? root : root + sep;
+        for (const key of this.cache.keys()) {
+            const [importerDir, spec, issuerDir] = key.split('\0');
+            if (importerDir === root || importerDir.startsWith(prefix) || issuerDir === root || issuerDir.startsWith(prefix) || spec.startsWith(prefix)) this.cache.delete(key);
+        }
     }
 }
 
