@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.8.0 (2026-12-04)
+
+  - Keep up with dozens of agents at once: at 50 agents, saves reach the
+  graph in 4 s p95 instead of 92 s, and peak memory drops from 1.4 GB to
+  533 MB
+  - Work out what an edit changed without starting git, and read branch
+  heads straight from .git
+  - Watch worktrees in storyhub (one watch per worktree on macOS and
+  Windows) instead of through Vite, so edits no longer set off
+  Storybook's git rescans
+  - Update each branch as soon as it's ready, so one busy branch doesn't
+  hold back the rest
+  - Drop a worktree's modules from Vite's module graph when it goes away
+  - Fix a refresh that could stop for good, and an edit right after a
+  branch joined being missed
+  - Add `pnpm swarm bench`, with results in benchmarks/
+
 ## 0.7.0 (2026-11-25)
 
 - improve cleanup behavior
