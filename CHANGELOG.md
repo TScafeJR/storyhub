@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.0 (2026-12-04)
+
+- Multi-agent fixes: per-branch previews, no lost joins on macOS, concurrent storyhub on
+
 ## Unreleased
 
   - Never lose a worktree or an edit to macOS dropping file events:
