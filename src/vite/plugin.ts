@@ -7,7 +7,7 @@ import { StoryHub } from '../core/state.js';
 import { CACHE_DIR, isTailwind4Entry, withWorktreeSources } from '../core/tailwind.js';
 import { isSelected, readSelection, type SelectionOptions } from '../core/selection.js';
 import { listWorktrees } from '../core/worktrees.js';
-import { BRANCH_FROM_LOCATION, branchImportersCode } from '../codegen.js';
+import { BRANCH_FROM_LOCATION, BRANCH_MODULE, branchModuleCode, IMPORT_PREFIX, viteBranchImportFnCode } from '../codegen.js';
 import { viteResolver } from './resolver.js';
 
 const PROBE = Symbol.for('storyhub.probe');
@@ -236,12 +236,6 @@ export function storyhubVitePlugin(opts: StoryhubVitePluginOptions): Plugin[] {
         for (const [file, used] of tailwindEntries) if (used !== key) reloadStylesheet(file);
     };
 
-    /**
-     * What the generated stories module depends on: each branch's worktree and affected stories.
-     * Regenerating it sends an HMR update to every open preview, so it happens only when this moves,
-     * not on every edit an agent saves.
-     */
-    let importersKey = '';
     /** Worktrees shown the last time branches changed, to drop the modules of those that left. */
     let shownRoots = new Set<string>();
     const onChange = () => {
@@ -251,22 +245,26 @@ export function storyhubVitePlugin(opts: StoryhubVitePluginOptions): Plugin[] {
         shownRoots = shown;
         allowRoots(hub.worktrees.map(w => w.path));
         addWorktreeRoots(hub.allWorktrees.filter(w => !w.isHub).map(w => w.path));
-        const key = JSON.stringify([...hub.branches.values()].map(b => [b.worktree.path, b.affectedStories]));
-        if (key !== importersKey) {
-            importersKey = key;
-            regenerate(STORIES_MODULE);
-        }
         refreshTailwind();
     };
 
-    /** Resolution decisions baked into transformed worktree modules are stale for these branches. */
+    /**
+     * Resolution decisions baked into transformed worktree modules are stale for these branches.
+     * Each is invalidated as a hot update, so it is imported again under a new `?t=` URL (a fresh
+     * instance, its imports resolved anew) by the branch's importers module of the new generation,
+     * which the branch's preview loads when it takes the new index (see codegen and the preset).
+     */
     const onStructure = (ids: string[]) => {
         if (!hub || !server) return;
-        for (const id of ids) {
-            const b = hub.branches.get(id);
-            if (!b) continue;
-            for (const [file, mods] of server.moduleGraph.fileToModulesMap) {
-                if (relInside(b.worktree.path, file) !== null) for (const m of mods) server.moduleGraph.invalidateModule(m);
+        const timestamp = Date.now();
+        for (const env of environments()) {
+            const seen = new Set<EnvironmentModuleNode>();
+            for (const id of ids) {
+                const b = hub.branches.get(id);
+                if (!b) continue;
+                for (const [file, mods] of env.moduleGraph.fileToModulesMap) {
+                    if (relInside(b.worktree.path, file) !== null) for (const m of mods) env.moduleGraph.invalidateModule(m, seen, timestamp, true);
+                }
             }
         }
     };
@@ -389,7 +387,7 @@ export function storyhubVitePlugin(opts: StoryhubVitePluginOptions): Plugin[] {
             // Both are generated modules with no source to map back to. An empty map says so; with
             // none at all, Vite would build and inline a full source map on every request, and
             // every open preview requests the stories module again each time it changes.
-            if (id.endsWith(STORIES_MODULE) && code.includes('importFn')) return { code: code + branchImportersCode(hub), map: NO_MAP };
+            if (id.endsWith(STORIES_MODULE) && code.includes('importFn')) return { code: code + viteBranchImportFnCode(), map: NO_MAP };
             if (id.endsWith(ANNOTATIONS_MODULE) && code.includes('getProjectAnnotations')) {
                 const extra = previewOverridesCode(code, hub, viteRoot, opts.gitRoot);
                 return extra ? { code: code + extra, map: NO_MAP } : null;
@@ -398,5 +396,47 @@ export function storyhubVitePlugin(opts: StoryhubVitePluginOptions): Plugin[] {
         }
     };
 
-    return [overlay, tailwind];
+    /**
+     * Makes each branch story file a hot-update boundary of its own. Storybook's builder strips
+     * story files' boundaries, so an edit travels up to the stories module, which every open
+     * preview shares: with an agent per worktree, each save had every preview fetch it again and
+     * re-render. A branch story file is loaded only by that branch's previews; this runs after
+     * that strip (`post`, added later), and hands the new version to the preview (see codegen).
+     */
+    const storyHmr: Plugin = {
+        name: 'storyhub:story-hmr',
+        apply: 'serve',
+        enforce: 'post',
+        transform(code, id) {
+            if (!hub || id.startsWith('\0')) return null;
+            const file = cleanId(id);
+            const branch = hub.branchForPath(file);
+            if (!branch) return null;
+            const rel = relInside(branch.worktree.path, file);
+            if (rel === null || !branch.affectedStories.includes(rel.split(sep).join('/'))) return null;
+            const key = IMPORT_PREFIX + join(branch.worktree.path, rel);
+            return {
+                code: `${code}\nif (import.meta.hot) import.meta.hot.accept((m) => { if (m && typeof globalThis.__storyhubHotStory === 'function') globalThis.__storyhubHotStory(${JSON.stringify(key)}, m); });\n`,
+                map: null
+            };
+        }
+    };
+
+    /** Serves each branch's story importers as a module of its own (see `viteBranchImportFnCode`). */
+    const BRANCH_ID = `\0${BRANCH_MODULE}`;
+    const branchModules: Plugin = {
+        name: 'storyhub:branch-importers',
+        apply: 'serve',
+        resolveId(source) {
+            return source.startsWith(BRANCH_ID) ? source : null;
+        },
+        load(id) {
+            if (!id.startsWith(BRANCH_ID)) return null;
+            const q = id.indexOf('?');
+            const branch = decodeURIComponent(id.slice(BRANCH_ID.length, q === -1 ? undefined : q));
+            return { code: branchModuleCode(hub, branch), map: NO_MAP };
+        }
+    };
+
+    return [overlay, tailwind, storyHmr, branchModules];
 }

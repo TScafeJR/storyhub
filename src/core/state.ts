@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events';
-import { existsSync, watch, type FSWatcher } from 'node:fs';
+import { existsSync } from 'node:fs';
+import { readdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { classifyDrift, mergeBase, workingChanges } from './diff.js';
@@ -12,7 +13,8 @@ import { gitCommonDir } from './servers.js';
 import { gitToplevel, listWorktrees } from './worktrees.js';
 import { CatFile, ChangeDetector } from './gitstore.js';
 import { HeadReader } from './heads.js';
-import { watchTree, type TreeEvent, type TreeWatcher } from './watch.js';
+import { logEventDelay, timingLog, timingOn } from './timing.js';
+import { createWatchHost, watchTree, type TreeEvent, type TreeWatcher, type Watch, type WatchHost } from './watch.js';
 
 export interface StoryHubOptions {
     /** Any directory inside the checkout that runs Storybook. */
@@ -90,6 +92,11 @@ const IGNORED = /(^|[\\/])(node_modules|\.git|dist|storybook-static|\.turbo|\.ne
 const GIT_NOISE = /(^|\/)(objects|logs|hooks|lfs|info|storyhub)(\/|$)|(^|\/)(index|COMMIT_EDITMSG|FETCH_HEAD|ORIG_HEAD|AUTO_MERGE|MERGE_MSG|gc\.pid|gc\.log)$|\.lock$/;
 
 const now = () => performance.timeOrigin + performance.now();
+/** A file's modification stamp, or '-' when it is missing. */
+const stamp = async (file: string) => {
+    const st = await stat(file).catch(() => null);
+    return st ? `${st.mtimeMs}:${st.size}` : '-';
+};
 /** Benchmarks (bench/swarm) observe refreshes through this hook; it costs nothing when unset. */
 const PROBE = Symbol.for('storyhub.probe');
 type Probe = (type: string, data: unknown) => void;
@@ -106,7 +113,12 @@ export class StoryHub extends EventEmitter {
     readonly refBase: string;
     private version: GraphVersion = EMPTY;
     private ctx: GraphContext;
-    private gitWatchers: FSWatcher[] = [];
+    private gitWatchers: Watch[] = [];
+    private watchHost: WatchHost = createWatchHost();
+    private recheckTimer: NodeJS.Timeout | undefined;
+    private pollTimer: NodeJS.Timeout | undefined;
+    /** The git metadata as the latest refresh found it (see `pollGit`). */
+    private gitSeen: string | null = null;
     /** One watcher per watched checkout (worktrees, and the hub when it is not watched by a builder). */
     private trees = new Map<string, TreeWatcher>();
     /** Worktrees being watched as branches, possibly not yet published: path → branch id. */
@@ -125,14 +137,34 @@ export class StoryHub extends EventEmitter {
     private commonDir = '';
     /** The hub's tracked and unignored files, as of the last full refresh. */
     private hubFiles = new Set<string>();
+    /** The hub's file list and the HEAD it was read at, reused while neither changes. */
+    private hubListing: { head: string; files: string[] } | null = null;
+    /**
+     * Branches being read for the first time. That read (a git diff of the whole worktree) runs
+     * outside the refresh queue, so a joining agent never holds up the others; the branch is
+     * published when it is ready. Edits to it meanwhile are noted in `joinEvents`.
+     */
+    private joining = new Map<string, { path: string; done: Promise<void> }>();
+    /** What happened in each joining branch while it was read: file, directory, or "re-read it all". */
+    private joinEvents = new Map<string, Map<string, 'file' | 'dir' | 'whole'>>();
+    /**
+     * Branches read before the refresh that started their read published their worktree: the
+     * first version that lists the worktree adopts them (see `publish`).
+     */
+    private joined = new Map<string, { path: string; head: string; hub: HubInputs; state: InternalBranch }>();
+    private closed = false;
     /** Per-branch shape (dirty files + affected stories); a change means rendered modules are stale. */
     private shapes = new Map<string, string>();
+    /** Branch id → the graph version its structure last changed in (see `generationOf`). */
+    private generations = new Map<string, number>();
     private fingerprints = new WeakMap<InternalBranch, string>();
     private lastFingerprint = '';
     private previewFingerprint: string | undefined;
     private configDirRel: string | null;
     /** Time spent per step of the current refresh, for benchmarks (summed over branches). */
     private steps: Record<string, number> = {};
+    /** With STORYHUB_DEBUG=timing: when each branch's oldest unpublished event arrived. */
+    private eventAt = new Map<string, number>();
     /** Steps awaited right now, by name: what a stuck refresh is waiting for. */
     private inFlight = new Map<string, number>();
     private async step<T>(name: string, work: Promise<T>): Promise<T> {
@@ -157,7 +189,11 @@ export class StoryHub extends EventEmitter {
             timer: !!this.timer,
             pending: { all: this.pending.all, git: [...this.pending.git], hub: this.pending.hub, branches: [...this.pending.branches.keys()] },
             inFlight: Object.fromEntries(this.inFlight),
+            joining: [...this.joining.keys()],
+            joined: [...this.joined.keys()],
+            deferred: [...this.joinEvents.keys()],
             watchedTrees: this.trees.size,
+            watcher: this.watchHost.kind,
             watchHandles: this.watchHandles
         };
     }
@@ -252,23 +288,35 @@ export class StoryHub extends EventEmitter {
     }
 
     private async computeAndPublish(work: Pending, prev: GraphVersion, start: number): Promise<void> {
+        // the git metadata this refresh is about to read, for the poll to compare with; a refresh of
+        // saved files alone reads none, and keeps the stats off an edit's path
+        if (this.watching && this.commonDir && (work.all || work.git.size > 0 || this.gitSeen === null)) this.gitSeen = await this.gitSignature();
         const quick = !work.all && !work.hub && prev !== EMPTY && !work.git.has('worktrees') && !work.git.has('other');
         if (quick && (await this.step('quick', this.computeQuick(work, prev, start)))) return;
         const result = await this.step('full', this.computeFull(work, prev));
-        this.publish(result.next, result.outcomes, start);
+        this.publish(this.withJoined(result.next, prev), result.outcomes, start);
+        // read for a worktree this refresh did not end up showing (turned off meanwhile)
+        for (const id of this.joined.keys()) if (!this.version.worktrees.some(w => w.id === id)) this.joined.delete(id);
     }
 
     /** Re-reads the repo's shape with git, then updates branches. */
     private async computeFull(work: Pending, prev: GraphVersion): Promise<{ next: GraphVersion; outcomes: Map<string, Outcome> }> {
-        const all = await this.step('listWorktrees', listWorktrees(this.root));
-        const selection = await this.step('selection', readSelection(this.root, this.opts.selection));
+        // independent reads, side by side
+        const [all, selection, hubHead] = await Promise.all([
+            this.step('listWorktrees', listWorktrees(this.root)),
+            this.step('selection', readSelection(this.root, this.opts.selection)),
+            this.step('hubHead', this.readHubHead())
+        ]);
         const allWorktrees = all.map(wt => ({ ...wt, selected: isSelected(wt, selection) }));
         const worktrees = allWorktrees.filter(wt => wt.isHub || wt.selected);
+        if (timingOn) timingLog(`full refresh lists ${all.length} worktrees, ${worktrees.length - 1} on`);
         // watch new worktrees before reading them, so an edit made meanwhile is not missed
         this.syncWatchers(worktrees);
         this.heads?.forget();
-        const hubHead = (await this.step('hubHead', git(this.root, ['rev-parse', 'HEAD']))).trim();
-        const files = (await this.step('hubFiles', git(this.root, ['ls-files', '-co', '--exclude-standard', '-z']))).split('\0').filter(Boolean);
+        // the hub's files only change with an edit in the hub or a move of its HEAD
+        const reuse = !work.all && !work.hub && this.hubListing?.head === hubHead;
+        const files = reuse ? this.hubListing!.files : (await this.step('hubFiles', git(this.root, ['ls-files', '-co', '--exclude-standard', '-z']))).split('\0').filter(Boolean);
+        this.hubListing = { head: hubHead, files };
         if (!this.detectorReady) {
             await this.detector.init(files);
             this.detectorReady = true;
@@ -292,6 +340,8 @@ export class StoryHub extends EventEmitter {
                 .map(async wt => {
                     const old = prev.branches.get(wt.id);
                     const rels = work.branches.get(wt.id);
+                    // a full re-read (startup, refresh()) returns complete; only live joins run apart
+                    if (!old && !work.all && this.join(wt, rels, hub)) return;
                     const same = old && !old.error && old.worktree.path === wt.path && old.worktree.branch === wt.branch;
                     if (!same || !keepChanges || rels === null) return outcomes.set(wt.id, { state: await this.computeBranch(wt, hub), read: true });
                     let state = old;
@@ -357,16 +407,19 @@ export class StoryHub extends EventEmitter {
         }
         // the repo's shape first (branches turned off disappear), then each branch as it is ready
         if (allWorktrees !== prev.allWorktrees) {
-            const branches = new Map([...prev.branches].filter(([id]) => worktrees.some(w => w.id === id)));
-            this.publish({ ...prev, id: prev.id + 1, worktrees, allWorktrees, branches }, new Map(), start);
+            // on top of the current version: a branch may have joined since this refresh started
+            const cur = this.version;
+            const branches = new Map([...cur.branches].filter(([id, b]) => worktrees.some(w => w.id === id && w.path === b.worktree.path)));
+            this.publish({ ...cur, id: cur.id + 1, worktrees, allWorktrees, branches }, new Map(), start);
         }
         const hub = { hubHead: prev.hubHead, hubStories: prev.hubStories, hubEdges: prev.hubEdges };
         await Promise.all(
             worktrees
                 .filter(wt => !wt.isHub)
                 .map(async wt => {
-                    const old = prev.branches.get(wt.id);
+                    const old = this.version.branches.get(wt.id) ?? prev.branches.get(wt.id);
                     const rels = work.branches.get(wt.id);
+                    if (!old && this.join(wt, rels, hub)) return;
                     let outcome: Outcome | null = null;
                     if (!old || old.error || old.worktree.path !== wt.path || rels === null) outcome = { state: await this.computeBranch(wt, hub), read: true };
                     else {
@@ -430,9 +483,13 @@ export class StoryHub extends EventEmitter {
 
     /** Makes `next` the current version and tells listeners what changed. */
     private publish(next: GraphVersion, outcomes: Map<string, Outcome>, start: number): void {
+        const adopted = this.adoptJoined(next);
+        if (adopted !== next) for (const id of adopted.branches.keys()) if (!next.branches.has(id)) outcomes = new Map(outcomes).set(id, { state: adopted.branches.get(id)!, read: true });
+        next = adopted;
         this.version = next;
         const resolver = this.ctx.resolver.stats;
         probe('refresh', { start, end: now(), version: next.id, branches: [...outcomes.keys()], read: [...outcomes].filter(([, o]) => o.read).map(([id]) => id), resolver: { ...resolver }, steps: this.steps });
+        if (timingOn) this.logTiming(next, outcomes, start);
         this.ctx.resolver.stats = { calls: 0, misses: 0, ms: 0, slowest: 0 };
         this.steps = {};
 
@@ -445,9 +502,14 @@ export class StoryHub extends EventEmitter {
             if (!b) continue;
             const shape = JSON.stringify([[...b.dirty].sort(), b.affectedStories]);
             if (this.shapes.has(id) && this.shapes.get(id) !== shape) restructured.push(id);
+            if (this.shapes.get(id) !== shape) this.generations.set(id, next.id);
             this.shapes.set(id, shape);
         }
-        for (const id of this.shapes.keys()) if (!next.branches.has(id)) this.shapes.delete(id);
+        for (const id of this.shapes.keys()) {
+            if (next.branches.has(id)) continue;
+            this.shapes.delete(id);
+            this.generations.delete(id);
+        }
         // 'previews': which branches load their own preview files changed
         const previewFingerprint = JSON.stringify([...next.branches.values()].filter(b => b.previewOverrides.length).map(b => [b.worktree.id, b.previewOverrides]));
         const previewsChanged = this.previewFingerprint !== undefined && this.previewFingerprint !== previewFingerprint;
@@ -461,6 +523,22 @@ export class StoryHub extends EventEmitter {
         }
         if (previewsChanged) this.emit('previews');
         if (restructured.length) this.emit('structure', restructured);
+    }
+
+    private logTiming(next: GraphVersion, outcomes: Map<string, Outcome>, start: number): void {
+        const end = now();
+        const steps = Object.entries(this.steps)
+            .filter(([name, ms]) => ms >= 1 && name !== 'quick' && name !== 'full')
+            .map(([name, ms]) => `${name} ${ms.toFixed(0)}`)
+            .join(', ');
+        const r = this.ctx.resolver.stats;
+        const ids = outcomes.size ? [...outcomes.keys()] : [...this.eventAt.keys()].filter(k => k === '(hub)');
+        for (const id of ids) {
+            const first = this.eventAt.get(id);
+            this.eventAt.delete(id);
+            const waited = first === undefined ? '' : `waited ${Math.max(0, start - first).toFixed(0)}ms, `;
+            timingLog(`${id} published v${next.id}: ${waited}refresh ${(end - start).toFixed(0)}ms (${steps || 'no steps'}; resolves ${r.calls}, ${r.misses} new, ${r.ms.toFixed(0)}ms)`);
+        }
     }
 
     private fingerprintOf(b: InternalBranch): string {
@@ -489,10 +567,130 @@ export class StoryHub extends EventEmitter {
         return hit;
     }
 
+    /**
+     * Starts reading a branch seen for the first time, outside the refresh queue (see `joining`).
+     * Returns false when the branch cannot join that way, and the caller reads it inline.
+     * `rels`: edits to it that this refresh was asked to handle; they wait for the join.
+     */
+    private join(wt: Worktree, rels: Set<string> | null | undefined, hub: HubInputs): boolean {
+        if (this.closed) return false;
+        const current = this.joining.get(wt.id);
+        if (current && current.path !== wt.path) return false;
+        let noted = this.joinEvents.get(wt.id);
+        if (!noted) this.joinEvents.set(wt.id, (noted = new Map()));
+        if (rels === null) noted.set('', 'whole');
+        else if (rels) for (const rel of rels) if (noted.get(rel) !== 'whole') noted.set(rel, 'file');
+        if (current) return true;
+        const done = (async () => {
+            // watching first (the worker confirms), then the read, which sees every earlier write
+            await this.watchHost.flush();
+            const startedAt = Date.now();
+            const state = await this.computeBranch(wt, hub);
+            const events = this.joinEvents.get(wt.id) ?? new Map<string, 'file' | 'dir' | 'whole'>();
+            const checked = new Map(events);
+            let after = await this.writtenSince(wt.path, checked, startedAt);
+            // noted while those were checked: certainly after the read started
+            for (const [rel, kind] of events) {
+                if (checked.get(rel) === kind || after === null) continue;
+                if (kind !== 'file') after = null;
+                else (after ??= new Set()).add(rel);
+            }
+            this.joining.delete(wt.id);
+            this.joinEvents.delete(wt.id);
+            if (this.closed) return;
+            const cur = this.version;
+            const still = cur.worktrees.find(w => w.id === wt.id);
+            if (!still) {
+                // the refresh that started this read has not published the worktree yet
+                if (this.running) this.joined.set(wt.id, { path: wt.path, head: wt.head, hub, state });
+                if (after !== undefined) this.redo(wt.id, after);
+                return;
+            }
+            if (still.path !== wt.path) return;
+            // the hub moved, or the branch's HEAD, while it was read: read it again
+            const stale = cur.hubHead !== hub.hubHead || cur.hubEdges !== hub.hubEdges || still.head !== wt.head;
+            if (!stale) this.publishBranch(wt.id, { state, read: true }, now());
+            const redo = stale ? null : after;
+            if (redo !== undefined) this.redo(wt.id, redo);
+        })();
+        this.joining.set(wt.id, { path: wt.path, done });
+        done.catch(err => this.opts.log?.(`storyhub: reading ${wt.id} failed: ${err}`));
+        return true;
+    }
+
+    /** Asks the next refresh to look at `files` of a branch again (null: all of it). */
+    private redo(id: string, files: Set<string> | null): void {
+        const held = this.pending.branches.get(id);
+        if (files === null || held === null) this.pending.branches.set(id, null);
+        else this.pending.branches.set(id, new Set([...(held ?? []), ...files]));
+        this.schedule();
+    }
+
+    /** `next` with the branches in `joined` whose worktree it lists, read against the same hub. */
+    private adoptJoined(next: GraphVersion): GraphVersion {
+        if (!this.joined.size) return next;
+        let branches: Map<string, InternalBranch> | null = null;
+        for (const [id, j] of this.joined) {
+            const w = next.worktrees.find(x => x.id === id);
+            if (!w) continue;
+            this.joined.delete(id);
+            if (next.branches.has(id) || w.path !== j.path) continue;
+            if (w.head !== j.head || next.hubHead !== j.hub.hubHead || next.hubEdges !== j.hub.hubEdges) {
+                this.redo(id, null);
+                continue;
+            }
+            (branches ??= new Map(next.branches)).set(id, j.state);
+        }
+        return branches ? { ...next, branches: sortById(branches) } : next;
+    }
+
+    /**
+     * Of the events noted while a branch was read, those the read may have missed: files written
+     * (or gone) since `since`. A worktree's own checkout reports every file it wrote just after
+     * storyhub starts watching it, and the read already saw all of those. Returns null for "read
+     * it all again" and undefined for nothing.
+     */
+    private async writtenSince(root: string, events: Map<string, 'file' | 'dir' | 'whole'>, since: number): Promise<Set<string> | null | undefined> {
+        if ([...events.values()].includes('whole')) return null;
+        const kept = new Set<string>();
+        let dirs = false;
+        await Promise.all(
+            [...events].map(async ([rel, kind]) => {
+                const st = await stat(join(root, rel)).catch(() => null);
+                // gone, or written since: the read may not have seen it
+                if (st && st.mtimeMs < since - 1) return;
+                if (kind === 'dir') dirs = true;
+                else kept.add(rel);
+            })
+        );
+        if (dirs) return null;
+        return kept.size ? kept : undefined;
+    }
+
+    /** `next`, plus branches that joined (were published) after `prev` while `next` was computed. */
+    private withJoined(next: GraphVersion, prev: GraphVersion): GraphVersion {
+        let branches: Map<string, InternalBranch> | null = null;
+        for (const [id, b] of this.version.branches) {
+            if (next.branches.has(id) || prev.branches.has(id)) continue;
+            if (!next.worktrees.some(w => w.id === id && w.path === b.worktree.path)) continue;
+            if (b.worktree.head !== next.worktrees.find(w => w.id === id)!.head || next.hubHead !== this.version.hubHead) continue;
+            (branches ??= new Map(next.branches)).set(id, b);
+        }
+        return branches ? { ...next, branches: sortById(branches) } : next;
+    }
+
+    /** The hub's HEAD commit, from .git when it can be read there. */
+    private async readHubHead(): Promise<string> {
+        const h = await this.heads?.read(this.root).catch(() => null);
+        if (h?.head) return h.head;
+        return (await git(this.root, ['rev-parse', 'HEAD'])).trim();
+    }
+
     /** A branch from scratch: its merge base and changed files from git, then its graph. */
     private async computeBranch(wt: Worktree, hub: HubInputs): Promise<InternalBranch> {
         try {
-            const base = await this.step('mergeBase', this.mergeBaseOf(hub.hubHead, wt.head));
+            // a worktree at the hub's commit (an agent that just started from main) is its own merge base
+            const base = wt.head === hub.hubHead ? wt.head : await this.step('mergeBase', this.mergeBaseOf(hub.hubHead, wt.head));
             if (!base) return { ...emptyBranch(wt), error: 'no common history with the hub checkout' };
             return await this.derive(wt, base, await this.step('gitDiff', workingChanges(wt.path, base)), hub);
         } catch (err) {
@@ -567,6 +765,14 @@ export class StoryHub extends EventEmitter {
     }
 
     /** The branch whose worktree contains `abs`, if any (in `version`, by default the current one). */
+    /**
+     * A number that changes whenever the branch's structure (dirty files, affected stories) does:
+     * previews load the branch's story importers under it, so a new structure is a new module.
+     */
+    generationOf(id: string): number {
+        return this.generations.get(id) ?? 0;
+    }
+
     branchForPath(abs: string, version: GraphVersion = this.version): InternalBranch | undefined {
         for (const b of version.branches.values()) if (relInside(b.worktree.path, abs) !== null) return b;
         return undefined;
@@ -588,6 +794,11 @@ export class StoryHub extends EventEmitter {
         if (!owner) return;
         const rel = relInside(owner.root, abs);
         if (rel === null || IGNORED.test(rel)) return;
+        if (timingOn) {
+            const key = owner.id ?? '(hub)';
+            if (!this.eventAt.has(key)) this.eventAt.set(key, now());
+            logEventDelay(event, abs, `${key} ${rel}`);
+        }
         // the stat stamp could miss a rewrite within its resolution; the event cannot
         this.ctx.specs.invalidate(abs);
         // macOS reports most saves as renames, which watchers pass on as adds; a file that already
@@ -595,14 +806,21 @@ export class StoryHub extends EventEmitter {
         const added = event === 'add' && !this.existed(owner.id, rel);
         const structural = added || event === 'unlink' || event === 'addDir' || event === 'unlinkDir';
         if (!owner.id) {
-            if (structural) this.ctx.resolver.clear();
+            if (structural) this.ctx.resolver.invalidateFor(realpath(abs));
             if (rel.endsWith('.gitattributes')) this.detectorReady = false;
             this.pending.hub = true;
         } else {
-            if (structural) this.ctx.resolver.clearUnder(owner.root);
+            if (structural) this.ctx.resolver.invalidateFor(realpath(abs), owner.root);
             const id = owner.id;
             const whole = event === 'addDir' || event === 'unlinkDir' || rel.endsWith('.gitignore') || rel.endsWith('.gitattributes');
             if (rel.endsWith('.gitignore')) this.detector.forgetVisible(owner.root);
+            // a branch being read for the first time: note it for when that read is done
+            const noted = this.joinEvents.get(id);
+            if (noted) {
+                const kind = rel.endsWith('.gitignore') || rel.endsWith('.gitattributes') ? 'whole' : event === 'addDir' || event === 'unlinkDir' ? 'dir' : 'file';
+                if (noted.get(rel) !== 'whole') noted.set(rel, kind);
+                return;
+            }
             const files = this.pending.branches.get(id);
             if (whole || files === null) this.pending.branches.set(id, null);
             else if (files) files.add(rel);
@@ -655,8 +873,9 @@ export class StoryHub extends EventEmitter {
 
     /** Resolves once no refresh is running, scheduled or waiting for events already received. */
     async whenIdle(): Promise<void> {
-        while (this.timer || this.running || hasWork(this.pending)) {
+        while (this.timer || this.running || hasWork(this.pending) || this.joining.size) {
             if (this.running) await this.running.catch(() => {});
+            else if (this.joining.size) await Promise.all([...this.joining.values()].map(j => j.done));
             // always let timers and I/O run between checks: never spin on microtasks
             await new Promise(r => setTimeout(r, 5));
         }
@@ -699,6 +918,8 @@ export class StoryHub extends EventEmitter {
         );
         const watchHub = typeof this.opts.watch === 'object' ? this.opts.watch.hub !== false : true;
         if (watchHub) this.addTree(this.root);
+        this.pollTimer = setInterval(() => void this.pollGit().catch(() => {}), 1000);
+        this.pollTimer.unref();
     }
 
     private watchedGitDirs = new Set<string>();
@@ -706,11 +927,12 @@ export class StoryHub extends EventEmitter {
     private watchGit(dir: string, recursive: boolean, classify: (name: string) => GitChange | null, headOf: (name: string) => string = () => 'all'): void {
         if (this.watchedGitDirs.has(dir) || !existsSync(dir)) return;
         try {
-            const w = watch(dir, { recursive }, (_event, file) => {
-                const name = file ? toPosix(String(file)) : '';
+            const w = this.watchHost.watch(dir, { recursive }, (_event, file) => {
+                const name = file ? toPosix(file) : '';
                 // storyhub/ holds our own server records; writing them must not trigger refreshes
                 if (GIT_NOISE.test(name)) return;
                 const kind = classify(name);
+                if (timingOn) timingLog(`git ${relInside(this.commonDir, join(dir, name)) ?? name} ${_event} -> ${kind ?? 'ignored'}`);
                 if (!kind) return;
                 if (!recursive && name === 'worktrees') this.watchGit(join(this.commonDir, 'worktrees'), true, () => 'worktrees');
                 if (kind === 'worktrees' || kind === 'other') this.ctx.resolver.clear();
@@ -741,9 +963,60 @@ export class StoryHub extends EventEmitter {
                 abs => {
                     const rel = relInside(root, abs);
                     return rel !== null && IGNORED.test(rel);
-                }
+                },
+                undefined,
+                this.watchHost.watch
             )
         );
+        this.watchesChanged();
+    }
+
+    /**
+     * Adding or closing a watch makes the worker's FSEvents stream start over (see WatchHost), and
+     * an edit saved in another worktree at that moment can go unreported. Shortly after, the files
+     * each branch has changed are compared again; the git poll covers commits and worktrees.
+     */
+    private watchesChanged(): void {
+        if (this.watchHost.kind !== 'worker' || this.recheckTimer) return;
+        this.recheckTimer = setTimeout(() => {
+            this.recheckTimer = undefined;
+            if (this.closed) return;
+            for (const [id, b] of this.version.branches) {
+                if (this.joining.has(id) || !b.changes.length) continue;
+                this.redo(id, new Set(b.changes.map(c => c.rel)));
+            }
+        }, 300);
+        this.recheckTimer.unref();
+    }
+
+    /** Git metadata, by file stamps alone: which worktrees exist (and are ready), HEADs, refs, config. */
+    private async gitSignature(): Promise<string> {
+        const dir = this.commonDir;
+        const parts: string[] = await Promise.all([stamp(join(dir, 'config')), stamp(join(dir, 'HEAD')), stamp(join(dir, 'packed-refs'))]);
+        const names = (await readdir(join(dir, 'worktrees')).catch(() => [] as string[])).sort();
+        for (const name of names) {
+            const wt = join(dir, 'worktrees', name);
+            parts.push(name, ...(await Promise.all([stamp(join(wt, 'HEAD')), stamp(join(wt, 'locked')), stamp(join(wt, 'gitdir'))])));
+        }
+        const branches = [...new Set(this.version.worktrees.map(w => w.branch).filter((b): b is string => !!b))].sort();
+        for (const b of branches) parts.push(b, await stamp(join(dir, 'refs', 'heads', b)));
+        return parts.join('|');
+    }
+
+    /**
+     * A safety net under the git watchers: a lost event (see WatchHost) must not leave a worktree
+     * unlisted or a commit unseen. Compares the metadata with what the latest refresh found.
+     */
+    private async pollGit(): Promise<void> {
+        if (this.closed || !this.commonDir || this.running || this.timer || hasWork(this.pending)) return;
+        const sig = await this.gitSignature();
+        if (this.closed || this.running || this.timer || hasWork(this.pending)) return;
+        if (this.gitSeen !== null && sig !== this.gitSeen) {
+            if (timingOn) timingLog('git metadata changed without an event: refreshing');
+            this.pending.git.add('worktrees');
+            this.schedule();
+        }
+        this.gitSeen = sig;
     }
 
     /** Watches the shown worktrees, and stops watching the ones that are no longer shown. */
@@ -756,6 +1029,7 @@ export class StoryHub extends EventEmitter {
             if (root !== this.root && !this.shown.has(root)) {
                 t.close();
                 this.trees.delete(root);
+                this.watchesChanged();
             }
         }
     }
@@ -769,13 +1043,17 @@ export class StoryHub extends EventEmitter {
     }
 
     async close(): Promise<void> {
+        this.closed = true;
         clearTimeout(this.timer);
+        clearTimeout(this.recheckTimer);
+        clearInterval(this.pollTimer);
         for (const w of this.gitWatchers) w.close();
         this.gitWatchers = [];
         this.watchedGitDirs.clear();
         for (const t of this.trees.values()) t.close();
         this.trees.clear();
         this.catFile.close();
+        this.watchHost.close();
     }
 }
 

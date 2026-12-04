@@ -225,7 +225,12 @@ export async function runBench(opts) {
         });
         say('agents joining');
         for (const a of agents) await agentGit(hub, 'worktree', 'add', '-q', '-b', a.branch, a.dir, 'main');
-        await until(async () => (await branches(base)).length === n, `${n} branches to appear`, 120_000, 100);
+        await until(async () => (await branches(base)).length === n, `${n} branches to appear`, 120_000, 100).catch(async err => {
+            const shown = new Set((await branches(base).catch(() => [])).map(b => b.id));
+            record.hubAtJoinTimeout = { missing: agents.filter(a => !shown.has(a.id)).map(a => a.id), engine: await rpc('hub').catch(e => String(e)) };
+            say(`join timed out: ${JSON.stringify(record.hubAtJoinTimeout)}`);
+            throw err;
+        });
         const joinMs = Date.now() - p0;
         record.phases.join = processStats(await rpc('drain'), r0, await rusage(server.pid), joinMs, 0);
         say(`joined in ${(joinMs / 1000).toFixed(1)}s`);
@@ -318,8 +323,20 @@ export async function runBench(opts) {
             return rec;
         };
         const edits = [];
+        const visible = e => !e.marker || agents.find(a => a.id === e.agent).seen.get(e.marker.split(':')[0])?.some(s => s.k >= Number(e.marker.split(':')[1]) && s.t >= e.writeAt - 5);
+        const inGraph = e => e.kind === 'commit' || server.refreshes.some(r => r.start >= e.writeAt - 0.5 && (r.scope === 'all' || r.branches?.includes(e.agent)));
+        if (schedule === 'single') {
+            // one save at a time, with every worktree on: each one lands (graph and screen) before
+            // the next, which is the one-file edit refresh the targets are about
+            for (const { agent, step } of times) {
+                const e = { ...(await act(agents[agent], plans[agent][step])), at: now() - workStart, step };
+                edits.push(e);
+                await until(async () => inGraph(e) && visible(e), 'the edit to land', 10_000, 10).catch(() => {});
+                await sleep(300);
+            }
+        }
         await Promise.all(
-            times.map(({ agent, step, at }) => {
+            (schedule === 'single' ? [] : times).map(({ agent, step, at }) => {
                 const a = agents[agent];
                 const run = async () => {
                     const wait = workStart + at - now();
@@ -333,7 +350,6 @@ export async function runBench(opts) {
         );
         const lastWrite = Math.max(...edits.map(e => e.writeAt));
         // wait until every edit is on screen and in the graph, or 30 s after the last one
-        const visible = e => !e.marker || agents.find(a => a.id === e.agent).seen.get(e.marker.split(':')[0])?.some(s => s.k >= Number(e.marker.split(':')[1]) && s.t >= e.writeAt - 5);
         await until(async () => edits.every(visible) && now() - lastWrite > 1500, 'edits to settle', 30_000 + 1500, 200).catch(() => {});
         await sleep(500);
         const workMs = Date.now() - p0;

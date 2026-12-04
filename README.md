@@ -227,26 +227,46 @@ storyhub is built to keep up when dozens of agents work in their own worktrees a
 - It watches worktrees itself, with one recursive watch per worktree on macOS and Windows and one per directory on Linux, so Vite never watches them file by file. An edit in a worktree also doesn't set off Storybook's git rescan.
 - It works out what an edit changed without starting git. It hashes the saved file and compares the result with the merge base, reads branch heads straight from `.git`, and recognizes a plain commit as one that changes nothing on screen. Git runs only when the repo's shape changes, such as a worktree being added or removed or the main branch moving.
 - Each branch updates as soon as it's ready, so one busy branch doesn't hold back the rest. When a worktree goes away, its modules are dropped from Vite's module graph too.
+- With Vite, an edit reaches only the previews showing that branch. Each branch loads its stories from a module of its own, and its story files take their own hot updates, so the other agents' previews never hear of it. A branch's first edit, which changes which files it serves, is a hot update too rather than a page reload.
+- On macOS it watches from a worker thread. Every directory watch in a process shares one FSEvents stream, which is restarted whenever any watch is added or closed, and events in between are lost. Vite and addons add and close watches all the time, so watching beside them could miss a new worktree or a save.
 
 Measured with `pnpm swarm bench` (see [benchmarks/](benchmarks)): 50 agents each make 10 edits and commits in 1.5-second windows, with their stories open in a browser. The figures are medians of 3 runs on a 6-core laptop:
 
-| 50 agents | 0.7.0 | now |
-|---|---|---|
-| save to graph, p95 | 92 s | 4.2 s |
-| save to screen, p95 | 105 s, with 353 edits never shown | 20 s |
-| dev server event-loop delay, p99 | 1.8 s | 0.2 s |
-| peak memory | 1,418 MB | 533 MB |
-| JS heap kept after the agents leave | 297 MB | 20 MB |
-| git processes per edit started by storyhub | 1.1 | 0.1 |
-| file watches | 14,898 | 353 |
+| 50 agents | 0.7.0 | 0.8.0 | now |
+|---|---|---|---|
+| save to graph, p95 | 92 s | 4.2 s | 0.6 s |
+| save to screen, p95 | 105 s, with 353 edits never shown | 20 s | 3.3 s |
+| dev server event-loop delay, p99 | 1.8 s | 0.2 s | 0.08 s |
+| peak memory | 1,418 MB | 533 MB | 449 MB |
+| JS heap kept after the agents leave | 297 MB | 20 MB | 4 MB |
+| git processes per edit started by storyhub | 1.1 | 0.1 | 0.1 |
+| file watches | 14,898 | 353 | 300 |
 
 With 5 agents, saves reach the graph in 179 ms p95.
+
+One edit at a time is the everyday case. With `--schedule single`, each of the 50 agents makes 10 edits one after another, and each edit is waited on until it is on screen:
+
+| 50 worktrees, one edit at a time | 0.8.0 | now |
+|---|---|---|
+| save to graph, p95 | 407 ms | 151 ms |
+| save to screen, p95 | 868 ms | 290 ms |
 
 Storybook 10's own change detection runs several git commands every time a commit lands in any worktree. With many agents committing, it ends up starting most of the git processes that remain. If you don't use its change badges or review workflow, you can turn it off in `.storybook/main.ts`:
 
 ```ts
 features: { changeDetection: false },
 ```
+
+If saves seem slow to reach Storybook on your project, start it with `STORYHUB_DEBUG=timing` and save a file in a worktree. storyhub logs each stage of that save: how long the file event took to arrive after the write, how long it waited for a refresh, what the refresh spent its time on, and how long the branch's story index took to build.
+
+```sh
+STORYHUB_DEBUG=timing npm run storybook
+# storyhub timing: feat-x src/Button.tsx add event 11ms after the write
+# storyhub timing: feat-x published v42: waited 50ms, refresh 3ms (classify 2, graph 1; resolves 0, 0 new, 0ms)
+# storyhub timing: feat-x index built in 6ms (4 entries, first for this state)
+```
+
+When an agent's worktree appears, storyhub reads it in the background, so the other branches keep updating while it does. The new branch shows up once git has checked the fresh checkout, which takes about half a second on a repo of 2,500 files. `storyhub on`, run in many new worktrees at once, waits its turn for `.git/config` instead of failing.
 
 ## Notes on branch titles
 

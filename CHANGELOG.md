@@ -1,5 +1,32 @@
 # Changelog
 
+## Unreleased
+
+  - Never lose a worktree or an edit to macOS dropping file events:
+  storyhub watches from a worker thread, which has an FSEvents stream of
+  its own, and checks git metadata every second as a safety net. Before,
+  a worktree that finished `git worktree add` while another watch was
+  added or closed could stay unlisted until the next restart
+  - Send each edit only to the previews showing that branch (Vite): each
+  branch loads its stories from a module of its own, and its story files
+  take their own hot updates. Before, every save had every open preview
+  fetch the shared stories module again. At 50 worktrees saving one at a
+  time, saves reach the screen in 290 ms p95 (868 ms in 0.8.0) and the
+  graph in 151 ms (407 ms); with 50 agents saving at once, in 3.3 s
+  (20 s) and 0.6 s (4.2 s)
+  - Show a branch's first edit without reloading its preview: with Vite,
+  the modules whose imports moved arrive as a hot update and the preview
+  takes the branch's new index in place
+  - Let `storyhub on` and `off` run in many worktrees at once: they wait
+  for a `.git/config` lock held by another one instead of failing (or,
+  for `off`, adding an exclude instead of removing the include)
+  - Join new worktrees in the background, so a slow checkout doesn't hold
+  back edits in the rest, and skip worktrees git is still checking out
+  - Keep import resolutions that a new or removed file can't change,
+  instead of dropping them all
+  - Add `STORYHUB_DEBUG=timing`, which logs where each refresh spent its
+  time
+
 ## 0.8.0 (2026-12-04)
 
   - Keep up with dozens of agents at once: at 50 agents, saves reach the

@@ -4,7 +4,7 @@
 //   bench     run the agent-swarm benchmark
 //             --agents 5,20,50   agent counts (default 8,50)
 //             --runs 3           runs per agent count (default 1)
-//             --schedule windowed|free   (default windowed)
+//             --schedule windowed|free|single   (default windowed; single: one save at a time)
 //             --actions 10       actions per agent
 //             --lib current|<snapshot>|<git ref>   storyhub build to test (default current)
 //             --label name       name for the results

@@ -7,7 +7,7 @@ import { git } from '../../src/core/git.js';
 import { CatFile, ChangeDetector } from '../../src/core/gitstore.js';
 import { SpecCache } from '../../src/core/graph.js';
 import { HeadReader } from '../../src/core/heads.js';
-import { watchTree, type TreeEvent } from '../../src/core/watch.js';
+import { createWatchHost, directWatch, watchTree, type TreeEvent } from '../../src/core/watch.js';
 // @ts-expect-error untyped fixture script
 import { runGit } from '../fixtures/create-fixture.mjs';
 
@@ -157,4 +157,50 @@ describe('watchTree', () => {
             expect(w.handles).toBe(0);
         });
     }
+});
+
+describe('WatchHost', () => {
+    // macOS shares one FSEvents stream per thread and restarts it whenever a watch is added or
+    // closed, losing events meanwhile; the worker's watches must not lose any to other code's churn
+    it.runIf(process.platform === 'darwin')('reports every event while the rest of the process adds and closes watches', async () => {
+        const root = realpathSync(mkdtempSync(join(tmpdir(), 'storyhub-host-')));
+        mkdirSync(join(root, 'a'));
+        for (let i = 0; i < 10; i++) mkdirSync(join(root, `b${i}`));
+        const host = createWatchHost(true);
+        const seen = new Set<string>();
+        try {
+            host.watch(join(root, 'a'), { recursive: true }, (_e, f) => f && seen.add(f));
+            await host.flush();
+            await new Promise(r => setTimeout(r, 300));
+            const others: Array<{ close(): void }> = [];
+            const churn = setInterval(() => {
+                if (others.length > 5) others.shift()!.close();
+                others.push(directWatch(join(root, `b${others.length % 10}`), { recursive: true }, () => {}));
+            }, 10);
+            for (let i = 0; i < 150; i++) {
+                writeFileSync(join(root, 'a', `f${i}`), 'x');
+                await new Promise(r => setTimeout(r, 4));
+            }
+            await new Promise(r => setTimeout(r, 1200));
+            clearInterval(churn);
+            for (const o of others) o.close();
+            expect(150 - [...seen].filter(f => /^f\d+$/.test(f)).length).toBe(0);
+        } finally {
+            host.close();
+            rmSync(root, { recursive: true, force: true });
+        }
+    });
+});
+
+describe('git', () => {
+    it('waits out a config lock held by another process instead of failing', async () => {
+        const dir = realpathSync(mkdtempSync(join(tmpdir(), 'storyhub-lock-')));
+        try {
+            runGit(dir, 'init', '-q');
+            await Promise.all(Array.from({ length: 20 }, (_, i) => git(dir, ['config', '--add', 'storyhub.include', `agent/${i}`])));
+            expect((await git(dir, ['config', '--get-all', 'storyhub.include'])).trim().split('\n').sort()).toEqual(Array.from({ length: 20 }, (_, i) => `agent/${i}`).sort());
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    });
 });

@@ -166,10 +166,20 @@ function suite(builder: 'vite' | 'webpack') {
             const page = await browser.newPage();
             await renderedRoot(page, '/__storyhub/feat-button/iframe.html?id=components-button--primary&viewMode=story', '[data-testid=button]');
             await page.evaluate(() => ((window as unknown as { storyhubMarker: number }).storyhubMarker = 42));
+            // another branch's preview, open at the same time, should not hear of this edit
+            const other = await browser.newPage();
+            await renderedRoot(other, '/__storyhub/feat-theme/iframe.html?id=components-card--default&viewMode=story', '[data-testid=card]');
+            await new Promise(r => setTimeout(r, 500));
+            const fetched: string[] = [];
+            other.on('request', req => void (req.url().includes('storybook-stories') && fetched.push(req.url())));
             const file = join(fx.worktrees['feat-button'], 'src/components/Button.tsx');
             writeFileSync(file, readFileSync(file, 'utf8').replace('{label} v2', '{label} v3'));
             await until(async () => (await page.locator('[data-testid=button]').innerText()) === 'Primary v3', 'HMR update');
             expect(await page.evaluate(() => (window as unknown as { storyhubMarker?: number }).storyhubMarker)).toBe(42); // no full reload
+            await new Promise(r => setTimeout(r, 500));
+            // with Vite, the branch's story file takes the update itself (webpack has its own HMR)
+            expect(fetched.length).toBe(builder === 'vite' ? 0 : fetched.length);
+            await other.close();
             await page.close();
         });
 
@@ -179,9 +189,20 @@ function suite(builder: 'vite' | 'webpack') {
             const page = await browser.newPage();
             await renderedRoot(page, '/__storyhub/feat-theme/iframe.html?id=components-card--default&viewMode=story', '[data-testid=card]');
             expect(await page.locator('[data-testid=label]').innerText()).toBe('label:card');
+            await page.evaluate(() => ((window as unknown as { storyhubMarker: number }).storyhubMarker = 7));
+            const other = await browser.newPage();
+            await renderedRoot(other, '/__storyhub/feat-button/iframe.html?id=components-button--primary&viewMode=story', '[data-testid=button]');
+            const fetched: string[] = [];
+            other.on('request', req => void (req.url().includes('storybook-stories') && fetched.push(req.url())));
             const file = join(fx.worktrees['feat-theme'], 'src/components/Label.tsx');
             writeFileSync(file, readFileSync(file, 'utf8').replace('label:{text}', 'label9:{text}'));
             await until(async () => (await page.locator('[data-testid=label]').innerText({ timeout: 1000 }).catch(() => '')) === 'label9:card', 'branch iframe to render the worktree Label', 60_000);
+            // with Vite it is taken in place, as a hot update and a new index; webpack reloads the page
+            expect(await page.evaluate(() => (window as unknown as { storyhubMarker?: number }).storyhubMarker)).toBe(builder === 'vite' ? 7 : undefined);
+            // and with Vite, nothing shared changed: another branch's preview fetches nothing
+            await new Promise(r => setTimeout(r, 500));
+            expect(fetched.length).toBe(builder === 'vite' ? 0 : fetched.length);
+            await other.close();
             await page.close();
         });
 

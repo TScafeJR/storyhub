@@ -201,6 +201,63 @@ describe('seeded swarm checker', () => {
         }
     });
 
+    it('reads a joining branch apart from the queue, and applies edits made while it joins', async () => {
+        const hub = await StoryHub.create({ ...options(), watch: true, debounceMs: 5 });
+        const wt = join(fx.dir, 'agent-join');
+        try {
+            const other = Object.keys(fx.worktrees)[0];
+            runGit(fx.hub, 'worktree', 'add', '-q', '-b', 'agent-join', wt);
+            runGit(fx.hub, 'config', '--add', 'storyhub.include', 'agent-join');
+            // an edit right after joining, before storyhub has read the branch
+            writeFileSync(join(wt, 'src/components/Badge.tsx'), `import React from 'react';\nexport const Badge = () => <em>joined</em>;\n`);
+            // and one in a branch already shown, while the join is under way
+            writeFileSync(join(fx.worktrees[other], 'src/components/Badge.tsx'), `import React from 'react';\nexport const Badge = () => <em>other</em>;\n`);
+            const deadline = Date.now() + 15_000;
+            const done = () => {
+                const b = hub.branches.get('agent-join');
+                return b?.changes.some(c => c.rel === 'src/components/Badge.tsx') && hub.branches.get(other)?.changes.some(c => c.rel === 'src/components/Badge.tsx');
+            };
+            while (!done() && Date.now() < deadline) await new Promise(r => setTimeout(r, 50));
+            await hub.whenIdle();
+            expect(hub.branches.get('agent-join')!.changes.map(c => c.rel)).toContain('src/components/Badge.tsx');
+            expect(hub.branches.get('agent-join')!.affectedStories).toContain('src/components/Badge.stories.tsx');
+            expect(hub.branches.get(other)!.changes.map(c => c.rel)).toContain('src/components/Badge.tsx');
+            expect(hub.diagnostics()).toMatchObject({ joining: [], deferred: [] });
+        } finally {
+            await hub.close();
+            runGit(fx.hub, 'config', '--unset', 'storyhub.include', 'agent-join');
+            runGit(fx.hub, 'worktree', 'remove', '--force', wt);
+            runGit(fx.hub, 'branch', '-q', '-D', 'agent-join');
+            runGit(fx.hub, 'checkout', '-q', '--', '.');
+            for (const dir of Object.values(fx.worktrees)) runGit(dir, 'checkout', '-q', '--', '.');
+        }
+    });
+
+    it('shows every worktree of a burst switched on by a pattern', async () => {
+        const hub = await StoryHub.create({ ...options(), watch: true, debounceMs: 5 });
+        const names = Array.from({ length: 8 }, (_, i) => `burst-${i}`);
+        try {
+            runGit(fx.hub, 'config', '--add', 'storyhub.include', 'burst-*');
+            const { execFile } = await import('node:child_process');
+            const add = (name: string) => new Promise<void>((res, rej) => execFile('git', ['worktree', 'add', '-q', '-b', name, join(fx.dir, name)], { cwd: fx.hub }, err => (err ? rej(err) : res())));
+            // created side by side, as an orchestrator starting agents would
+            await Promise.all(names.map(add));
+            const deadline = Date.now() + 20_000;
+            while (names.some(n => !hub.branches.has(n)) && Date.now() < deadline) await new Promise(r => setTimeout(r, 50));
+            await hub.whenIdle();
+            expect(names.filter(n => !hub.branches.has(n))).toEqual([]);
+            for (const n of names) expect(hub.branches.get(n)!.changes).toEqual([]);
+            expect(hub.diagnostics()).toMatchObject({ joining: [], joined: [], deferred: [] });
+        } finally {
+            await hub.close();
+            runGit(fx.hub, 'config', '--unset', 'storyhub.include', 'burst-\\*');
+            for (const n of names) {
+                runGit(fx.hub, 'worktree', 'remove', '--force', join(fx.dir, n));
+                runGit(fx.hub, 'branch', '-q', '-D', n);
+            }
+        }
+    });
+
     it('readers holding a version never see it change', async () => {
         // a worktree of its own: the seeded runs above leave theirs in any state
         const wt = join(fx.dir, 'agent-pin');

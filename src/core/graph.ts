@@ -150,8 +150,13 @@ export class SpecCache {
 const RESOLVE_TIMEOUT_MS = 15_000;
 
 /** Caches resolutions per (importer directory, specifier, issuer directory). */
+/** A path without its extension: the part import specifiers name. */
+const stemOf = (path: string) => path.replace(/\.[^./\\]+$/, '');
+
 export class ResolveCache {
     private cache = new Map<string, Promise<string | null>>();
+    /** Settled answers, by key (see `invalidateFor`). */
+    private settled = new Map<string, string | null>();
     /** Counters for benchmarks: lookups, cache misses, time spent in the resolver, the slowest one. */
     stats = { calls: 0, misses: 0, ms: 0, slowest: 0 };
     constructor(private resolveFn: ResolveFn) {}
@@ -183,12 +188,46 @@ export class ResolveCache {
             });
             hit = Promise.race([pending.finally(() => clearTimeout(timer)), timeout]);
             this.cache.set(key, hit);
+            const mine = hit;
+            void mine.then(r => {
+                if (this.cache.get(key) === mine) this.settled.set(key, r);
+            });
         }
         return hit;
     }
 
     clear(): void {
         this.cache.clear();
+        this.settled.clear();
+    }
+
+    /**
+     * Forgets the resolutions a file or directory appearing or disappearing at `path` can change:
+     * those that failed, and those that found a file with the same name but another extension or
+     * the `index` file of a directory of that name (`./Button` finds `Button.tsx` before
+     * `Button/index.tsx`). Every other answer still stands, as it does in Vite's own module graph.
+     * With `root`, only resolutions made from inside that checkout or into it are considered.
+     */
+    invalidateFor(path: string, root?: string): void {
+        const stem = stemOf(path);
+        const prefix = root ? (root.endsWith(sep) ? root : root + sep) : '';
+        for (const key of this.cache.keys()) {
+            if (root) {
+                const [importerDir, spec, issuerDir] = key.split('\0');
+                const inside = importerDir === root || importerDir.startsWith(prefix) || issuerDir === root || issuerDir.startsWith(prefix) || spec.startsWith(prefix);
+                if (!inside) continue;
+            }
+            if (!this.settled.has(key)) {
+                // still resolving: it may or may not have seen the file
+                this.cache.delete(key);
+                continue;
+            }
+            const r = this.settled.get(key);
+            if (r === null || r === undefined || r === path || stemOf(r) === stem || dirname(r) === stem || dirname(r) === path) {
+                this.cache.delete(key);
+                this.settled.delete(key);
+            }
+        }
     }
 
     /**
@@ -199,7 +238,10 @@ export class ResolveCache {
         const prefix = root.endsWith(sep) ? root : root + sep;
         for (const key of this.cache.keys()) {
             const [importerDir, spec, issuerDir] = key.split('\0');
-            if (importerDir === root || importerDir.startsWith(prefix) || issuerDir === root || issuerDir.startsWith(prefix) || spec.startsWith(prefix)) this.cache.delete(key);
+            if (importerDir === root || importerDir.startsWith(prefix) || issuerDir === root || issuerDir.startsWith(prefix) || spec.startsWith(prefix)) {
+                this.cache.delete(key);
+                this.settled.delete(key);
+            }
         }
     }
 }

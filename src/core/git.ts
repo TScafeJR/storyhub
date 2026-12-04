@@ -10,9 +10,22 @@ const run = promisify(execFile);
  */
 const gitEnv = () => ({ ...process.env, GIT_OPTIONAL_LOCKS: '0' });
 
+/** Another git process holds a lock file (`.git/config.lock`, ...): worth waiting for. */
+const LOCKED = /could not lock config file|Unable to create '[^']*\.lock'/;
+
 export async function git(cwd: string, args: string[]): Promise<string> {
-    const { stdout } = await run('git', args, { cwd, maxBuffer: 64 * 1024 * 1024, encoding: 'utf8', env: gitEnv() });
-    return stdout;
+    // agents set up side by side run `storyhub on` (or git config) at the same moment, and git
+    // gives up at once on a lock another one holds: retry for up to about two seconds
+    for (let attempt = 0; ; attempt++) {
+        try {
+            const { stdout } = await run('git', args, { cwd, maxBuffer: 64 * 1024 * 1024, encoding: 'utf8', env: gitEnv() });
+            return stdout;
+        } catch (err) {
+            const stderr = String((err as { stderr?: unknown }).stderr ?? '');
+            if (attempt >= 20 || !LOCKED.test(stderr)) throw err;
+            await new Promise(r => setTimeout(r, 25 + Math.random() * 75));
+        }
+    }
 }
 
 export async function gitTry(cwd: string, args: string[]): Promise<string | null> {

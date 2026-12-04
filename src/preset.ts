@@ -11,6 +11,7 @@ import { isNodeModules, realpath, relInside } from './core/paths.js';
 import { isSelected, readSelection, type SelectionOptions } from './core/selection.js';
 import { gitCommonDir, registerServer } from './core/servers.js';
 import { ROOT_ENV } from './core/tailwind.js';
+import { timingLog, timingOn } from './core/timing.js';
 import { gitToplevel, listWorktrees } from './core/worktrees.js';
 import { createMcpHandler } from './mcp/server.js';
 import { buildBranchIndex, isStoryFileFor, type IndexContext, type StoryIndex } from './server/branchIndex.js';
@@ -204,7 +205,9 @@ async function branchIndex(options: PresetOptions, id: string, pinned?: GraphVer
     // index when it changes, so the pair identifies the result: every iframe reload asks for it
     const hit = branchIndexes.get(branch);
     if (hit && hit.hubIdx === hubIdx && hit.ctx === ctx) return hit.index;
+    const t0 = performance.now();
     const index = buildBranchIndex(ctx, branch, hubIdx);
+    if (timingOn) void index.then(i => timingLog(`${id} index built in ${(performance.now() - t0).toFixed(0)}ms (${Object.keys(i.entries).length} entries${hit ? '' : ', first for this state'})`), () => {});
     branchIndexes.set(branch, { hubIdx, ctx, index });
     index.catch(() => branchIndexes.delete(branch));
     return index;
@@ -257,17 +260,31 @@ const allowedHostsOf = (options: PresetOptions): AllowedHosts => {
 /** A value safe to place inside an inline <script>. */
 const scriptJson = (value: unknown) => JSON.stringify(value).replace(/</g, '\\u003c');
 
-/** Injected into each branch iframe: reload when the branch's structure (dirty/affected sets) changes. */
 /**
- * Injected into each branch iframe: reload when that branch's structure changes. Uses a plain
- * server-sent event stream so it works the same with every builder.
+ * Injected into each branch iframe: follows that branch's structure changes, over a plain
+ * server-sent event stream so it works the same with every builder. 'reload' reloads the page.
+ * 'restructure' (Vite) loads the branch's index again and hands it to the preview, which renders
+ * the story anew; the modules whose imports moved arrive as a hot update (see the Vite plugin).
  */
-const reloadSnippet = (id: string) => `<script>
+const reloadSnippet = (id: string, generation: number) => `<script>
+window.__storyhubGen = ${scriptJson(generation)};
 (function () {
   if (typeof EventSource === 'undefined') return;
+  var id = ${scriptJson(id)};
+  var mine = function (e) { try { return JSON.parse(e.data).ids.indexOf(id) !== -1; } catch (err) { return false; } };
   var source = new EventSource('${REF_BASE}/events');
-  source.addEventListener('reload', function (e) {
-    try { if (JSON.parse(e.data).ids.indexOf(${scriptJson(id)}) !== -1) location.reload(); } catch (err) { /* ignore malformed events */ }
+  source.addEventListener('reload', function (e) { if (mine(e)) location.reload(); });
+  var latest = 0;
+  source.addEventListener('restructure', function (e) {
+    if (!mine(e)) return;
+    try { var gen = JSON.parse(e.data).gens[id]; if (gen != null) window.__storyhubGen = gen; } catch (err) { /* older server */ }
+    var preview = window.__STORYBOOK_PREVIEW__;
+    if (!preview || !preview.storyStoreValue || typeof preview.onStoriesChanged !== 'function') return location.reload();
+    var n = ++latest;
+    fetch(new URL('index.json', location.href), { cache: 'no-store' })
+      .then(function (r) { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
+      .then(function (index) { if (n === latest) return preview.onStoriesChanged({ storyIndex: index }); })
+      .catch(function () { location.reload(); });
   });
 })();
 </script>`;
@@ -335,7 +352,7 @@ export const experimental_devServer = async (app: App, options: PresetOptions) =
                 if (!(await s.hub.promise).branches.has(id)) return sendJson(res, 404, { error: `unknown branch ${id}` });
                 // same preview bundle as the hub; only the URL (and so ./index.json) differs
                 const upstream = await upstreamIframe(options, url.search);
-                const html = upstream.html.replace('</head>', `${reloadSnippet(id)}</head>`);
+                const html = upstream.html.replace('</head>', `${reloadSnippet(id, (await s.hub.promise).generationOf(id))}</head>`);
                 res.writeHead(upstream.status, { 'Content-Type': 'text/html', 'Cache-Control': 'no-store' });
                 return res.end(html);
             }
@@ -382,7 +399,9 @@ export const experimental_serverChannel = async (channel: Channel, options: Pres
     if (!isDev(options)) return channel;
     void session(options.configDir).hub.promise.then(hub => {
         hub.on('change', (summaries: BranchSummary[]) => channel.emit(BRANCHES_EVENT, summaries));
-        hub.on('structure', (ids: string[]) => broadcast('reload', { ids }));
+        // with Vite, the plugin hot-updates what moved and the preview takes the new index in place
+        const viaHmr = !!session(options.configDir).server;
+        hub.on('structure', (ids: string[]) => broadcast(viaHmr ? 'restructure' : 'reload', { ids, gens: Object.fromEntries(ids.map(id => [id, hub.generationOf(id)])) }));
         hub.on('previews', () => broadcast('reload', { ids: [...hub.branches.keys()] }));
     });
     return channel;

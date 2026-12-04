@@ -26,9 +26,11 @@ export async function mergeBase(hubRoot: string, a: string, b: string): Promise<
 
 /** Files that differ between `base` and the working tree at `cwd`, including untracked files. */
 export async function workingChanges(cwd: string, base: string): Promise<FileChange[]> {
-    const tracked = parseNameStatus(await git(cwd, ['diff', '--name-status', '--no-renames', '-z', base]));
+    // both read the whole worktree; run them side by side
+    const [diff, others] = await Promise.all([git(cwd, ['diff', '--name-status', '--no-renames', '-z', base]), untracked(cwd)]);
+    const tracked = parseNameStatus(diff);
     const seen = new Set(tracked.map(c => c.rel));
-    for (const rel of await untracked(cwd)) if (!seen.has(rel)) tracked.push({ rel, kind: 'A' });
+    for (const rel of others) if (!seen.has(rel)) tracked.push({ rel, kind: 'A' });
     return tracked.sort((x, y) => x.rel.localeCompare(y.rel));
 }
 
