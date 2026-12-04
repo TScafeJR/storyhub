@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { IMPORT_PREFIX } from '../codegen.js';
 import { realpath, relInside } from '../core/paths.js';
-import type { StoryHub } from '../core/state.js';
+import type { GraphVersion, StoryHub } from '../core/state.js';
 import type { IndexEntry, StoryIndex } from '../server/branchIndex.js';
 import { runStories, type StoryRun } from './browser.js';
 
@@ -17,6 +17,8 @@ export interface StoryInput {
 
 export interface StoryContext {
     hub: StoryHub;
+    /** The hub version this request reads, start to finish. */
+    version: GraphVersion;
     hubIndex: StoryIndex;
     branchIndex: (id: string) => Promise<StoryIndex | null>;
     origin: string;
@@ -76,9 +78,9 @@ export function iframeUrl(ctx: StoryContext, branch: string | null, storyId: str
 /** The branch a story path belongs to, from its location on disk; null for the hub. */
 function branchOfPath(ctx: StoryContext, abs: string): { branch: string | null } | { error: string } {
     const p = existsSync(abs) ? realpath(abs) : abs;
-    const shown = ctx.hub.branchForPath(p);
+    const shown = ctx.hub.branchForPath(p, ctx.version);
     if (shown) return { branch: shown.worktree.id };
-    const hidden = ctx.hub.allWorktrees.find(w => !w.isHub && relInside(w.path, p) !== null);
+    const hidden = ctx.version.allWorktrees.find(w => !w.isHub && relInside(w.path, p) !== null);
     if (hidden) return { error: `${abs} is in worktree ${hidden.branch ?? hidden.path}, which is not shown in Storybook. Turn it on first: run \`npx --no-install storyhub on\` inside it.` };
     return { branch: null };
 }
@@ -87,8 +89,8 @@ const entryPath = (entry: IndexEntry): string => (entry.importPath.startsWith(IM
 
 /** Resolves addon-mcp style story inputs against the hub or a branch. */
 export async function resolveStories(ctx: StoryContext, inputs: StoryInput[], explicitBranch?: string): Promise<Array<ResolvedStory | Unresolved>> {
-    if (explicitBranch && !ctx.hub.branches.has(explicitBranch)) {
-        const known = [...ctx.hub.branches.keys()];
+    if (explicitBranch && !ctx.version.branches.has(explicitBranch)) {
+        const known = [...ctx.version.branches.keys()];
         return inputs.map(input => ({ input, error: `Unknown or hidden branch "${explicitBranch}". Shown branches: ${known.join(', ') || '(none; turn one on with `npx --no-install storyhub on`)'}` }));
     }
     const out: Array<ResolvedStory | Unresolved> = [];
@@ -112,7 +114,7 @@ export async function resolveStories(ctx: StoryContext, inputs: StoryInput[], ex
             entry = index.entries[input.storyId];
         } else if (input.absoluteStoryPath && input.exportName) {
             // a worktree path names its file in the branch; the same relative file in the hub otherwise
-            const rel = relInside(branch ? ctx.hub.branches.get(branch)!.worktree.path : ctx.hub.root, existsSync(input.absoluteStoryPath) ? realpath(input.absoluteStoryPath) : input.absoluteStoryPath);
+            const rel = relInside(branch ? ctx.version.branches.get(branch)!.worktree.path : ctx.hub.root, existsSync(input.absoluteStoryPath) ? realpath(input.absoluteStoryPath) : input.absoluteStoryPath);
             entry = Object.values(index.entries).find(e => e.type === 'story' && e.exportName === input.exportName && rel !== null && entryPath(e).endsWith(`/${rel}`));
         } else {
             out.push({ input, error: 'Each story needs a storyId, or an absoluteStoryPath with an exportName.' });

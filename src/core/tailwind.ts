@@ -54,6 +54,12 @@ export interface MirrorOptions {
     base: string;
     /** Worktree roots to mirror into. */
     worktrees: string[];
+    /**
+     * Files the branches add or modify (git-root relative, per worktree). When given, only these are
+     * added as sources instead of whole worktrees: every other file of a branch is identical to the
+     * hub's, which Tailwind already scans, so scanning (and watching) it again finds nothing new.
+     */
+    changed?: Array<{ worktree: string; rel: string }>;
 }
 
 /** `path` (absolute, may be a glob) as the same location inside each worktree. */
@@ -70,7 +76,7 @@ function mirror(path: string, opts: MirrorOptions): string[] {
  * `@source` paths, mapped into every worktree. Empty when there is nothing to add.
  */
 export function worktreeSources(css: string, file: string, opts: MirrorOptions): string {
-    if (!opts.worktrees.length) return '';
+    if (opts.changed ? !opts.changed.length : !opts.worktrees.length) return '';
     const dir = realpath(dirname(file));
     const paths: string[] = [];
     // `source(none)` turns automatic detection off; `source("dir")` moves its root
@@ -79,8 +85,27 @@ export function worktreeSources(css: string, file: string, opts: MirrorOptions):
     else if (importSource[2] !== 'none') paths.push(resolve(dir, importSource[4]));
     for (const m of css.matchAll(/@source\s+(['"])(.*?)\1/g)) paths.push(resolve(dir, m[2]));
     const lines = new Set<string>();
-    for (const p of paths) for (const target of mirror(p, opts)) lines.add(`@source ${JSON.stringify(target)};`);
-    return lines.size ? `\n${[...lines].join('\n')}\n` : '';
+    if (opts.changed) {
+        // a changed file counts when the hub's stylesheet would scan the same path
+        const root = realpath(opts.gitRoot);
+        const scopes = paths.map(p => (p === root ? '' : relInside(root, staticPrefix(p)))).filter((r): r is string => r !== null);
+        for (const { worktree, rel } of opts.changed) {
+            if (scopes.some(scope => scope === '' || rel === scope || rel.startsWith(`${scope}/`))) lines.add(`@source ${JSON.stringify(toPosix(join(worktree, rel)))};`);
+        }
+    } else {
+        for (const p of paths) for (const target of mirror(p, opts)) lines.add(`@source ${JSON.stringify(target)};`);
+    }
+    // changed files come in no particular order; sorted, the generated file only moves when they do
+    const out = opts.changed ? [...lines].sort() : [...lines];
+    return out.length ? `\n${out.join('\n')}\n` : '';
+}
+
+/** The part of a path before its first glob character (`src/**\/*.tsx` → `src`). */
+function staticPrefix(path: string): string {
+    const glob = path.search(/[*?{[]/);
+    if (glob === -1) return path;
+    const cut = path.lastIndexOf('/', glob);
+    return cut <= 0 ? path.slice(0, 1) : path.slice(0, cut);
 }
 
 /**

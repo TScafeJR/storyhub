@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs';
-import { join } from 'node:path';
-import { searchForWorkspaceRoot, type Plugin, type ViteDevServer } from 'vite';
+import { join, sep } from 'node:path';
+import { searchForWorkspaceRoot, type DevEnvironment, type EnvironmentModuleNode, type Plugin, type ViteDevServer } from 'vite';
 import { cleanId, isNodeModules, realpath, relInside } from '../core/paths.js';
 import { resolveFromWorktree } from '../core/resolve.js';
 import { StoryHub } from '../core/state.js';
@@ -10,8 +10,53 @@ import { listWorktrees } from '../core/worktrees.js';
 import { BRANCH_FROM_LOCATION, branchImportersCode } from '../codegen.js';
 import { viteResolver } from './resolver.js';
 
+const PROBE = Symbol.for('storyhub.probe');
 const STORIES_MODULE = 'storybook-stories.js';
 const ANNOTATIONS_MODULE = 'project-annotations.js';
+const filesKey = (files: Array<{ worktree: string; rel: string }>) => files.map(f => `${f.worktree}\0${f.rel}`).join('\n');
+/** What Vite does for a changed file: invalidate its modules and send the HMR update, without a watcher event. */
+function reloadModules(env: DevEnvironment, mods: Iterable<EnvironmentModuleNode>) {
+    for (const m of mods) {
+        env.moduleGraph.invalidateModule(m);
+        void env.reloadModule(m);
+    }
+}
+/**
+ * Drops a removed worktree's modules from an environment's module graph. Vite keeps a module for
+ * every file it ever served, even after the file is gone, so without this every agent that joins
+ * and leaves would leave its transformed modules (code and source maps) behind for good. A module
+ * dropped here that is asked for again is simply transformed anew.
+ */
+const UNRESOLVED_URLS = '_unresolvedUrlToModuleMap';
+function forgetModulesUnder(env: DevEnvironment, root: string): number {
+    const graph = env.moduleGraph;
+    const gone = new Set<EnvironmentModuleNode>();
+    for (const [file, mods] of graph.fileToModulesMap) {
+        if (relInside(root, file) === null) continue;
+        for (const m of mods) gone.add(m);
+        graph.fileToModulesMap.delete(file);
+    }
+    for (const m of gone) {
+        for (const dep of m.importedModules) dep.importers.delete(m);
+        for (const importer of m.importers) {
+            importer.importedModules.delete(m);
+            if (!gone.has(importer)) graph.invalidateModule(importer);
+        }
+        if (graph.urlToModuleMap.get(m.url) === m) graph.urlToModuleMap.delete(m.url);
+        if (m.id && graph.idToModuleMap.get(m.id) === m) graph.idToModuleMap.delete(m.id);
+        const etag = m.transformResult?.etag;
+        if (etag && graph.etagToModuleMap.get(etag) === m) graph.etagToModuleMap.delete(etag);
+    }
+    // internal: URLs not yet resolved, which may point at the dropped modules
+    const unresolved = (graph as unknown as Record<string, unknown>)[UNRESOLVED_URLS];
+    if (unresolved instanceof Map && gone.size) for (const [url, m] of unresolved) if (gone.has(m as EnvironmentModuleNode)) unresolved.delete(url);
+    return gone.size;
+}
+
+/** Vite's way of saying a module has no source map (and needs none generated). */
+const NO_MAP = { mappings: '' } as const;
+/** How long stylesheet updates are gathered before going out together (see `pendingStyles`). */
+const STYLE_FLUSH_MS = 300;
 /** CSS requests that are not stylesheets (raw text, URLs, workers). */
 const SPECIAL_QUERY = /[?&](?:raw|url|worker|sharedworker)\b/;
 
@@ -99,27 +144,118 @@ export function storyhubVitePlugin(opts: StoryhubVitePluginOptions): Plugin[] {
         for (const r of roots) if (!allow.includes(r)) allow.push(r);
     };
 
-    /** builder-vite regenerates (and HMR-patches) its virtual modules on a watcher change event. */
-    const regenerate = (suffix: string) => {
-        if (!server) return;
-        for (const id of server.moduleGraph.idToModuleMap.keys()) if (id.endsWith(suffix)) server.watcher.emit('change', id);
+    /**
+     * Worktrees other than the hub. Vite never watches them: every watcher event makes Storybook
+     * rescan git for changed stories, and chokidar would keep a watch per file. storyhub watches
+     * them itself, by directory, and passes edits to the module graph (see `reloadFile`).
+     */
+    const worktreeRoots = new Set<string>();
+    const inWorktree = (file: string) => {
+        for (const root of worktreeRoots) if (file === root || file.startsWith(root + sep)) return true;
+        return false;
+    };
+    const addWorktreeRoots = (paths: string[]) => {
+        for (const p of paths) {
+            if (worktreeRoots.has(p)) continue;
+            worktreeRoots.add(p);
+            // a checkout inside the Vite root may have been picked up before storyhub knew of it
+            void server?.watcher.unwatch(p);
+        }
     };
 
-    /** Tailwind 4 entry stylesheets served so far → the worktree roots their `@source` lines used. */
-    const tailwindEntries = new Map<string, string>();
-    const branchRoots = () => (hub?.worktrees ?? []).filter(w => !w.isHub).map(w => w.path);
+    const environments = (): DevEnvironment[] => Object.values(server?.environments ?? {});
+    /**
+     * Stylesheet updates waiting to go out. Every saved worktree file that Tailwind scans makes it
+     * regenerate the whole stylesheet, and every open preview (one per agent) fetch it again, so
+     * those updates go out together at most every STYLE_FLUSH_MS. Script updates, which put the
+     * edit on screen, are not held back.
+     */
+    const pendingStyles = new Map<DevEnvironment, Set<EnvironmentModuleNode>>();
+    let styleTimer: NodeJS.Timeout | undefined;
+    const flushStyles = () => {
+        styleTimer = undefined;
+        for (const [env, mods] of pendingStyles) {
+            const targets = new Set<EnvironmentModuleNode>();
+            for (const m of mods) {
+                if (m.id) targets.add(m);
+                else {
+                    // a file a stylesheet depends on (Tailwind's sources): update the stylesheets
+                    env.moduleGraph.invalidateModule(m);
+                    for (const importer of m.importers) targets.add(importer);
+                }
+            }
+            reloadModules(env, targets);
+        }
+        pendingStyles.clear();
+    };
+    const queueStyles = (env: DevEnvironment, mods: Iterable<EnvironmentModuleNode>) => {
+        let set = pendingStyles.get(env);
+        if (!set) pendingStyles.set(env, (set = new Set()));
+        for (const m of mods) set.add(m);
+        if (!styleTimer) {
+            styleTimer = setTimeout(flushStyles, STYLE_FLUSH_MS);
+            styleTimer.unref?.();
+        }
+    };
+    const reloadFile = (file: string) => {
+        for (const env of environments()) {
+            const mods = env.moduleGraph.getModulesByFile(file);
+            if (!mods) continue;
+            const code: EnvironmentModuleNode[] = [];
+            const styles: EnvironmentModuleNode[] = [];
+            // file-only entries (`type: 'asset'`, no id) are what Tailwind's addWatchFile creates
+            for (const m of mods) (!m.id && m.type === 'asset' ? styles : code).push(m);
+            if (code.length) reloadModules(env, code);
+            if (styles.length) queueStyles(env, styles);
+        }
+    };
+    const reloadStylesheet = (file: string) => {
+        for (const env of environments()) {
+            const mods = env.moduleGraph.getModulesByFile(file);
+            if (mods) queueStyles(env, mods);
+        }
+    };
+    /** Rebuilds builder-vite's virtual modules (which accept their own updates). */
+    const regenerate = (suffix: string) => {
+        for (const env of environments()) reloadModules(env, [...env.moduleGraph.idToModuleMap].filter(([id]) => id.endsWith(suffix)).map(([, m]) => m));
+    };
 
-    /** Turning a branch on or off changes which worktrees Tailwind must scan. */
+    /** Tailwind 4 entry stylesheets served so far → the branch files their `@source` lines used. */
+    const tailwindEntries = new Map<string, string>();
+    /** Files the shown branches add or modify: the only branch files Tailwind needs to scan. */
+    const branchFiles = () => {
+        const out: Array<{ worktree: string; rel: string }> = [];
+        for (const b of hub?.branches.values() ?? []) for (const c of b.changes) if (c.kind !== 'D') out.push({ worktree: b.worktree.path, rel: c.rel });
+        return out;
+    };
+
+    /** A branch adding or changing a file, or turning on or off, changes what Tailwind must scan. */
     const refreshTailwind = () => {
         if (!server) return;
-        const roots = branchRoots().join('\n');
-        for (const [file, used] of tailwindEntries) if (used !== roots) server.watcher.emit('change', file);
+        const key = filesKey(branchFiles());
+        for (const [file, used] of tailwindEntries) if (used !== key) reloadStylesheet(file);
     };
 
+    /**
+     * What the generated stories module depends on: each branch's worktree and affected stories.
+     * Regenerating it sends an HMR update to every open preview, so it happens only when this moves,
+     * not on every edit an agent saves.
+     */
+    let importersKey = '';
+    /** Worktrees shown the last time branches changed, to drop the modules of those that left. */
+    let shownRoots = new Set<string>();
     const onChange = () => {
         if (!hub) return;
+        const shown = new Set(hub.worktrees.filter(w => !w.isHub).map(w => w.path));
+        for (const root of shownRoots) if (!shown.has(root)) for (const env of environments()) forgetModulesUnder(env, root);
+        shownRoots = shown;
         allowRoots(hub.worktrees.map(w => w.path));
-        regenerate(STORIES_MODULE);
+        addWorktreeRoots(hub.allWorktrees.filter(w => !w.isHub).map(w => w.path));
+        const key = JSON.stringify([...hub.branches.values()].map(b => [b.worktree.path, b.affectedStories]));
+        if (key !== importersKey) {
+            importersKey = key;
+            regenerate(STORIES_MODULE);
+        }
         refreshTailwind();
     };
 
@@ -145,14 +281,18 @@ export function storyhubVitePlugin(opts: StoryhubVitePluginOptions): Plugin[] {
             selection: opts.selection,
             resolve: viteResolver(server),
             refBase: opts.refBase,
+            // Vite watches the hub; storyhub watches worktrees
             watch: { hub: false },
-            // reuse Vite's chokidar (it already ignores node_modules/.git) for worktree trees
-            addWatchRoots: roots => server!.watcher.add(roots),
             log: opts.log
         }).then(h => {
             hub = h;
             allowRoots(h.worktrees.map(w => w.path));
             server!.watcher.on('all', (event, file) => h.notify(event, file));
+            // an edit saved in a worktree: hot-update the modules built from that file, if any.
+            // A deleted file, or one a branch starts or stops changing, is handled by the refresh.
+            h.on('file', (event: string, file: string) => {
+                if (event === 'change' || event === 'add') reloadFile(file);
+            });
             h.on('change', onChange);
             h.on('structure', onStructure);
             h.on('previews', () => regenerate(ANNOTATIONS_MODULE));
@@ -172,9 +312,10 @@ export function storyhubVitePlugin(opts: StoryhubVitePluginOptions): Plugin[] {
             handler(code, id) {
                 const file = cleanId(id);
                 if (!file.endsWith('.css') || SPECIAL_QUERY.test(id) || isNodeModules(file) || !isTailwind4Entry(code, file)) return null;
-                const worktrees = branchRoots();
-                tailwindEntries.set(file, worktrees.join('\n'));
-                const out = withWorktreeSources(code, file, { gitRoot: opts.gitRoot, base: viteRoot, worktrees, cacheDir: join(viteRoot, CACHE_DIR) });
+                const changed = branchFiles();
+                tailwindEntries.set(file, filesKey(changed));
+                const worktrees = (hub?.worktrees ?? []).filter(w => !w.isHub).map(w => w.path);
+                const out = withWorktreeSources(code, file, { gitRoot: opts.gitRoot, base: viteRoot, worktrees, changed, cacheDir: join(viteRoot, CACHE_DIR) });
                 return { code: out, map: null };
             }
         }
@@ -188,10 +329,15 @@ export function storyhubVitePlugin(opts: StoryhubVitePluginOptions): Plugin[] {
         async config(config) {
             const root = config.root ?? process.cwd();
             const selection = await readSelection(opts.gitRoot, opts.selection).catch(() => null);
-            const worktrees = selection ? (await listWorktrees(opts.gitRoot).catch(() => [])).filter(w => isSelected(w, selection)) : [];
+            const all = await listWorktrees(opts.gitRoot).catch(() => []);
+            addWorktreeRoots(all.filter(w => !w.isHub).map(w => w.path));
+            const worktrees = selection ? all.filter(w => isSelected(w, selection)) : [];
             const existing = config.server?.fs?.allow;
             const base = existing && existing.length ? [] : [searchForWorkspaceRoot(root)];
-            return { server: { fs: { allow: [...base, opts.gitRoot, ...worktrees.map(w => w.path)] } } };
+            // `watch: null` turns Vite's watcher off; leave that alone. Otherwise the function joins
+            // the project's own `ignored` patterns (Vite concatenates them).
+            const watch = config.server?.watch === null ? {} : { watch: { ignored: [inWorktree] } };
+            return { server: { fs: { allow: [...base, opts.gitRoot, ...worktrees.map(w => w.path)] }, ...watch } };
         },
 
         configResolved(config) {
@@ -201,10 +347,14 @@ export function storyhubVitePlugin(opts: StoryhubVitePluginOptions): Plugin[] {
 
         configureServer(s) {
             server = s;
+            // benchmarks (bench/swarm) count the files Vite watches through this hook
+            (globalThis as { [PROBE]?: (type: string, data: unknown) => void })[PROBE]?.('vite', s);
             // resolution needs a started plugin container; kick off after createServer settles
             setTimeout(() => void start().catch(err => opts.log?.(`storyhub: failed to start: ${err?.stack ?? err}`)), 0);
             const close = s.close.bind(s);
             s.close = async () => {
+                clearTimeout(styleTimer);
+                pendingStyles.clear();
                 await hub?.close();
                 return close();
             };
@@ -236,10 +386,13 @@ export function storyhubVitePlugin(opts: StoryhubVitePluginOptions): Plugin[] {
         },
 
         transform(code, id) {
-            if (id.endsWith(STORIES_MODULE) && code.includes('importFn')) return { code: code + branchImportersCode(hub), map: null };
+            // Both are generated modules with no source to map back to. An empty map says so; with
+            // none at all, Vite would build and inline a full source map on every request, and
+            // every open preview requests the stories module again each time it changes.
+            if (id.endsWith(STORIES_MODULE) && code.includes('importFn')) return { code: code + branchImportersCode(hub), map: NO_MAP };
             if (id.endsWith(ANNOTATIONS_MODULE) && code.includes('getProjectAnnotations')) {
                 const extra = previewOverridesCode(code, hub, viteRoot, opts.gitRoot);
-                return extra ? { code: code + extra, map: null } : null;
+                return extra ? { code: code + extra, map: NO_MAP } : null;
             }
             return null;
         }

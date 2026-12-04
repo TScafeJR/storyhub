@@ -24,7 +24,14 @@ export interface Worktree {
  * (query stripped), or null when the import is external or unresolvable. `issuer`, when given,
  * is the worktree file the import is really made by (`importer` is then its hub twin).
  */
-export type ResolveFn = (spec: string, importer: string, issuer?: string) => Promise<string | null>;
+export type ResolveFn = ((spec: string, importer: string, issuer?: string) => Promise<string | null>) & {
+    /**
+     * False when the result never depends on `issuer` (Vite's resolver ignores it). Resolutions
+     * are then shared by every worktree importing from the same hub file, instead of being
+     * repeated once per branch.
+     */
+    usesIssuer?: boolean;
+};
 
 /** Builder adapter: everything storyhub needs from Vite, webpack, etc. */
 export interface BuilderAdapter {

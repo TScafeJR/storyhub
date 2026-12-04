@@ -11,3 +11,8 @@ test/.cache
 *.pem
 *.key
 *.p12
+
+upgrade-path.*
+
+# swarm benchmark projects, builds and raw results
+.swarm
