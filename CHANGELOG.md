@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.10.1 (2026-12-06)
+
+- clear stale include patterns (#1)
+
 ## 0.10.0 (2026-12-06)
 
 - `storyhub up` starts Storybook, and `storyhub down` stops it. `up` first stops the
