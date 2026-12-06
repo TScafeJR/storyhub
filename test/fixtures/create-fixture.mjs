@@ -110,7 +110,8 @@ const config: StorybookConfig = {
     stories: ['../src/**/*.stories.tsx'],
     addons: ['@storybook/addon-mcp', 'storyhub'],
     framework: '@storybook/react-vite',
-    core: { disableTelemetry: true },
+    // a name the way /etc/hosts would give it: only Storybook's setting lists it
+    core: { disableTelemetry: true, allowedHosts: ['storyhub.test'] },
     viteFinal: async vite => {
         vite.resolve ??= {};
         vite.resolve.alias = { ...(vite.resolve.alias as object), '@': fileURLToPath(new URL('../src', import.meta.url)) };
@@ -202,7 +203,8 @@ const config: StorybookConfig = {
     stories: ['../src/**/*.stories.tsx'],
     addons: ['@storybook/addon-webpack5-compiler-swc', 'storyhub'],
     framework: '@storybook/react-webpack5',
-    core: { disableTelemetry: true },
+    // a name the way /etc/hosts would give it: only Storybook's setting lists it
+    core: { disableTelemetry: true, allowedHosts: ['storyhub.test'] },
     webpackFinal: async webpack => {
         webpack.resolve ??= {};
         webpack.resolve.alias = { ...(webpack.resolve.alias as object), '@': fileURLToPath(new URL('../src', import.meta.url)) };

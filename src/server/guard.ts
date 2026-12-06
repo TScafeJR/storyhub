@@ -12,6 +12,22 @@ import { isIP } from 'node:net';
  */
 export type AllowedHosts = readonly string[] | true;
 
+const hostNames = (v: unknown) => (Array.isArray(v) ? v.filter((h): h is string => typeof h === 'string' && h.trim() !== '') : []);
+
+/**
+ * The hostnames storyhub's routes accept besides IPs and localhost: storyhub's own `allowedHosts`
+ * option, Storybook's `core.allowedHosts` (Storybook checks every request against it first, so a
+ * name listed there is one the user opens Storybook under) and the name given to `--host`.
+ * `true` from either option turns the check off, as it does in Storybook.
+ */
+export function mergeAllowedHosts(own: unknown, storybook: unknown, host?: unknown): AllowedHosts {
+    if (own === true || storybook === true) return true;
+    const list = [...hostNames(own), ...hostNames(storybook)];
+    // a wildcard bind address names no host; IPs are allowed anyway
+    if (typeof host === 'string' && host && isIP(host.replace(/^\[|\]$/g, '')) === 0) list.push(host);
+    return [...new Set(list)];
+}
+
 /** The hostname part of a Host header or URL host ("[::1]:6006" → "::1"). */
 export function hostnameOf(host: string): string {
     const h = host.trim().toLowerCase();
@@ -38,7 +54,7 @@ export function refusal(req: IncomingMessage, allowed: AllowedHosts = []): strin
     const host = req.headers.host;
     // browsers always send Host; a request without one did not come from a web page
     if (host !== undefined && !isAllowedHostname(hostnameOf(host), allowed)) {
-        return `Host "${host}" is not allowed. Add it to storyhub's allowedHosts option if you open Storybook under that name.`;
+        return `Host "${host}" is not allowed. If you open Storybook under that name, add it to core.allowedHosts in .storybook/main.ts.`;
     }
     const origin = req.headers.origin;
     if (origin !== undefined) {

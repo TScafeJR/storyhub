@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-import { existsSync, readFileSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { spawn } from 'node:child_process';
+import { existsSync, mkdirSync, openSync, readFileSync } from 'node:fs';
+import { basename, isAbsolute, join, relative, resolve } from 'node:path';
 import { type CleanCandidate, findCleanupCandidates, removeWorktrees } from './core/clean.js';
 import { classifyDrift, mergeBase, workingChanges } from './core/diff.js';
 import { git, gitTry } from './core/git.js';
@@ -8,9 +9,21 @@ import { realpath } from './core/paths.js';
 import { EXCLUDE_KEY, INCLUDE_KEY, isSelected, matches, readSelection, setSelected } from './core/selection.js';
 import { gitCommonDir, listServers, type ServerRecord } from './core/servers.js';
 import type { Worktree } from './core/types.js';
+import { findStorybookPackage, isStorybookProcess, mainFileIn, portInUse, portOf, stopServers, storybookBin, until, waitForPortFree } from './core/up.js';
 import { gitToplevel, listWorktrees, parseWorktreeList } from './core/worktrees.js';
 
 const HELP = `storyhub: your git worktrees as branch sections in one Storybook
+
+Running Storybook:
+  storyhub up [--port <n>] [--host <host>] [-d] [--dir <package>] [-c <config dir>] [--here]
+              [-- <storybook dev options>]
+      Stops the Storybooks this repo is running (from any checkout), then starts storybook dev
+      from the main checkout (--here: from the checkout you are in). It finds the package with
+      the .storybook config itself. Port: --port, else the port the last one used, else 6006.
+      Host: 127.0.0.1, so only this machine can reach it; pass --host 0.0.0.0 only to share it
+      on your network. -d runs it in the background, logging to .git/storyhub/storybook.log,
+      and returns once Storybook answers.
+  storyhub down               Stops the Storybooks this repo is running.
 
 Choosing branches (opt-in; stored in this repo's local git config, never committed):
   storyhub on [target...]     Show worktrees in Storybook. No target = the worktree you are in.
@@ -214,6 +227,120 @@ async function status() {
     }
 }
 
+/** Removes `name <value>` or `name=<value>` from `args` and returns the value. */
+function takeOption(args: string[], ...names: string[]): string | undefined {
+    for (const name of names) {
+        const i = args.findIndex(a => a === name || a.startsWith(`${name}=`));
+        if (i === -1) continue;
+        const inline = args[i].includes('=');
+        const value = inline ? args[i].slice(args[i].indexOf('=') + 1) : args[i + 1];
+        if (value === undefined || (!inline && value.startsWith('-'))) throw new Error(`${name} needs a value`);
+        args.splice(i, inline ? 1 : 2);
+        return value;
+    }
+    return undefined;
+}
+
+/** Splits `storyhub up` arguments into storyhub's own options and those after `--` for Storybook. */
+function upArgs() {
+    const cut = rest.indexOf('--');
+    const own = cut === -1 ? rest : rest.slice(0, cut);
+    const extra = cut === -1 ? [] : rest.slice(cut + 1);
+    const ownList = [...own];
+    // --port and --host given to Storybook after -- count as storyhub's, so they are not passed twice
+    const port = takeOption(ownList, '--port', '-p') ?? takeOption(extra, '--port', '-p');
+    const host = takeOption(ownList, '--host') ?? takeOption(extra, '--host');
+    const dir = takeOption(ownList, '--dir');
+    const configDir = takeOption(ownList, '--config-dir', '-c') ?? takeOption(extra, '--config-dir', '-c');
+    const detach = ownList.includes('-d') || ownList.includes('--detach');
+    const here = ownList.includes('--here');
+    const unknown = ownList.filter(a => !['-d', '--detach', '--here'].includes(a));
+    if (unknown.length) throw new Error(`unknown option ${unknown[0]} (Storybook's own options go after --, e.g. storyhub up -- --no-open)`);
+    if (port !== undefined && !(Number.isInteger(Number(port)) && Number(port) > 0 && Number(port) < 65536)) throw new Error(`--port must be a port number, not "${port}"`);
+    return { port: port === undefined ? undefined : Number(port), host, dir, configDir, detach, here, extra };
+}
+
+async function stopAll(servers: ServerRecord[]) {
+    if (!servers.length) return;
+    for (const s of servers) console.log(`Stopping Storybook at ${s.url} (pid ${s.pid}, from ${s.root})`);
+    const { skipped } = await stopServers(servers);
+    for (const { record, reason } of skipped) console.log(`  left ${record.url} alone: ${reason}`);
+}
+
+async function down() {
+    const { servers } = await repoWorktrees();
+    if (!servers.length) return console.log('No Storybook is running for this repo.');
+    await stopAll(servers);
+}
+
+async function up() {
+    const opts = upArgs();
+    const { main, here, servers } = await repoWorktrees();
+    const checkout = opts.here ? here : main;
+    // the directory you are in, carried over to the checkout Storybook runs from
+    const cwd = join(checkout, relative(here, process.cwd()));
+    // a relative --dir names a package of the checkout Storybook runs from, like the directory you are in
+    const pkgDir = opts.dir ? resolve(cwd, opts.dir) : await findStorybookPackage(checkout, cwd);
+    const configDir = opts.configDir ?? '.storybook';
+    const mainFile = mainFileIn(isAbsolute(configDir) ? configDir : join(pkgDir, configDir));
+    if (!mainFile) throw new Error(`no main.* in ${join(pkgDir, configDir)}. Pass -c <config dir> if Storybook's config lives elsewhere.`);
+    if (!/['"]storyhub['"]/.test(readFileSync(mainFile, 'utf8'))) console.log(`note: ${mainFile} does not list 'storyhub' in addons, so branches will not show up.`);
+    const bin = storybookBin(pkgDir);
+    const last = servers.at(-1);
+    const port = opts.port ?? (last && portOf(last)) ?? 6006;
+    const host = opts.host ?? '127.0.0.1';
+
+    const taken = () => new Error(`port ${port} is in use by a program that is not one of this repo's Storybooks. Find it with \`lsof -nP -iTCP:${port} -sTCP:LISTEN\`, or pick another port with --port.`);
+    // check before stopping anything, so a port clash never costs you the Storybook you had
+    if (!servers.some(s => portOf(s) === port) && ((await portInUse(port)) || (await portInUse(port, '::1')))) throw taken();
+    await stopAll(servers);
+    if (!(await waitForPortFree(port))) throw taken();
+
+    const args = [bin, 'dev', '-p', String(port), '--host', host, ...(opts.configDir ? ['-c', opts.configDir] : [])];
+    // in the background there is nobody to answer a prompt or look at a new browser tab
+    if (opts.detach) for (const f of ['--ci', '--no-open']) if (!opts.extra.includes(f)) args.push(f);
+    args.push(...opts.extra);
+    const shown = host === '127.0.0.1' || host === '0.0.0.0' || host === '::' ? 'localhost' : host.includes(':') ? `[${host}]` : host;
+    const url = `http://${shown}:${port}`;
+    console.log(`Starting Storybook from ${relative(process.cwd(), pkgDir) || '.'} at ${url}`);
+
+    if (!opts.detach) {
+        const child = spawn(process.execPath, args, { cwd: pkgDir, stdio: 'inherit' });
+        // Ctrl-C reaches Storybook from the terminal itself; wait for it to finish shutting down
+        process.on('SIGINT', () => {});
+        for (const sig of ['SIGTERM', 'SIGHUP'] as const) process.on(sig, () => child.kill(sig));
+        const code = await new Promise<number>(r => child.on('exit', (c, sig) => r(c ?? (sig ? 1 : 0))));
+        process.exitCode = code;
+        return;
+    }
+
+    const logFile = join(await gitCommonDir(here), 'storyhub', 'storybook.log');
+    mkdirSync(join(logFile, '..'), { recursive: true });
+    const fd = openSync(logFile, 'w');
+    const child = spawn(process.execPath, args, { cwd: pkgDir, stdio: ['ignore', fd, fd], detached: true });
+    child.unref();
+    let exited = false;
+    child.once('exit', () => (exited = true));
+    // poll by IP: an IP Host header is always allowed, whatever name Storybook is opened under
+    const poll = `http://${host.includes(':') && host !== '::' ? `[${host}]` : /^[\d.]+$/.test(host) && host !== '0.0.0.0' ? host : '127.0.0.1'}:${port}`;
+    const ok = async (path: string) => {
+        try {
+            return (await fetch(poll + path, { signal: AbortSignal.timeout(2000) })).ok;
+        } catch {
+            return false;
+        }
+    };
+    const tail = () => readFileSync(logFile, 'utf8').split('\n').slice(-25).join('\n');
+    if (!(await until(async () => exited || (await ok('/index.json')), 240_000, 500)) || exited) {
+        if (!exited && child.pid && isStorybookProcess(child.pid)) process.kill(child.pid, 'SIGTERM');
+        throw new Error(`Storybook did not start. The end of ${logFile}:\n${tail()}`);
+    }
+    if (!(await until(async () => exited || (await ok('/__storyhub/branches.json')), 60_000, 500)) || exited) {
+        console.log(`note: Storybook is up, but storyhub's routes do not answer. Run storyhub doctor in ${pkgDir}.`);
+    }
+    console.log(`Storybook is up at ${url} (pid ${child.pid}). Log: ${logFile}\nStop it with storyhub down.`);
+}
+
 async function doctor() {
     const checks: Array<[string, boolean, string]> = [];
     const cwd = process.cwd();
@@ -234,7 +361,7 @@ async function doctor() {
     }
     const { createRequire } = await import('node:module');
     const req = createRequire(`${cwd}/`);
-    let pkg: { dependencies?: Record<string, string>; devDependencies?: Record<string, string> } = {};
+    let pkg: { dependencies?: Record<string, string>; devDependencies?: Record<string, string>; scripts?: Record<string, string> } = {};
     try {
         pkg = JSON.parse(readFileSync(join(cwd, 'package.json'), 'utf8'));
     } catch {
@@ -257,12 +384,25 @@ async function doctor() {
     checks.push(['storyhub installed here', deps.includes('storyhub'), deps.includes('storyhub') ? 'yes' : 'add it as a devDependency of this package: npm install -D -E storyhub']);
     if (!mainFile) checks.push(['storybook config', false, `no main.* in ${configDir} (pass -c <dir> if it lives elsewhere)`]);
     else checks.push(['addon registered', /['"]storyhub['"]/.test(mainText), /['"]storyhub['"]/.test(mainText) ? mainFile : `add 'storyhub' to addons in ${mainFile}`]);
+    // a package script that starts Storybook directly: suggest storyhub up, and flag one that
+    // opens Storybook to the network with its host check off
+    const tips: string[] = [];
+    const [script, command] = Object.entries(pkg.scripts ?? {}).find(([, c]) => /\bstorybook dev\b/.test(c)) ?? [];
+    if (script && command) {
+        const wide = /--host[= ](0\.0\.0\.0|::)(\s|$)/.test(command);
+        if (wide) checks.push(['storybook stays on this machine', /allowedHosts/.test(mainText), /allowedHosts/.test(mainText) ? `"${script}" listens on every network interface (--host); core.allowedHosts keeps host checks on` : `"${script}" runs storybook dev with --host 0.0.0.0 and no core.allowedHosts, so anyone on your network can open it and use its MCP server. Drop --host 0.0.0.0 (storyhub up listens on 127.0.0.1)`]);
+        const port = /(?:-p|--port)[= ](\d+)/.exec(command)?.[1];
+        tips.push(`"${script}" can be \`storyhub up${port ? ` --port ${port}` : ''}\`: it stops the Storybook already running for this repo first, from any checkout, and starts this one on 127.0.0.1.`);
+    }
     for (const [name, ok, detail] of checks) console.log(`${ok ? '✓' : '✗'} ${name}: ${detail}`);
+    for (const tip of tips) console.log(`→ ${tip}`);
     if (checks.some(c => !c[1])) process.exitCode = 1;
 }
 
 try {
     if (cmd === '--version' || cmd === '-v' || cmd === 'version') console.log(version);
+    else if (cmd === 'up') await up();
+    else if (cmd === 'down') await down();
     else if (cmd === 'on') await toggle(true);
     else if (cmd === 'off') await toggle(false);
     else if (cmd === 'list') await list();

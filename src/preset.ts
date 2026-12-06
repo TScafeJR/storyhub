@@ -15,7 +15,7 @@ import { timingLog, timingOn } from './core/timing.js';
 import { gitToplevel, listWorktrees } from './core/worktrees.js';
 import { createMcpHandler } from './mcp/server.js';
 import { buildBranchIndex, isStoryFileFor, type IndexContext, type StoryIndex } from './server/branchIndex.js';
-import { refusal, type AllowedHosts } from './server/guard.js';
+import { mergeAllowedHosts, refusal } from './server/guard.js';
 
 export const REF_BASE = '/__storyhub';
 export const MCP_PATH = '/storyhub/mcp';
@@ -248,15 +248,6 @@ const selfOrigin = (options: PresetOptions) => {
     return `${options.https ? 'https' : 'http'}://${host.includes(':') ? `[${host}]` : host}:${options.port ?? 6006}`;
 };
 
-/** Hostnames allowed besides IPs and localhost: the `allowedHosts` option plus Storybook's own --host. */
-const allowedHostsOf = (options: PresetOptions): AllowedHosts => {
-    const opt = options.allowedHosts;
-    if (opt === true) return true;
-    const list = Array.isArray(opt) ? opt.filter((h): h is string => typeof h === 'string') : [];
-    if (typeof options.host === 'string' && options.host) list.push(options.host);
-    return list;
-};
-
 /** A value safe to place inside an inline <script>. */
 const scriptJson = (value: unknown) => JSON.stringify(value).replace(/</g, '\\u003c');
 
@@ -303,7 +294,8 @@ const sendJson = (res: ServerResponse, status: number, body: unknown) => {
 export const experimental_devServer = async (app: App, options: PresetOptions) => {
     if (!isDev(options)) return app;
     const s = session(options.configDir);
-    const allowedHosts = allowedHostsOf(options);
+    const core = await options.presets.apply<{ allowedHosts?: unknown } | undefined>('core').catch(() => undefined);
+    const allowedHosts = mergeAllowedHosts(options.allowedHosts, core?.allowedHosts, options.host);
     const mcp = createMcpHandler({
         getHub: () => s.hub.promise,
         getHubIndex: () => hubIndex(options),

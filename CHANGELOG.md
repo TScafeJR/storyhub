@@ -1,38 +1,72 @@
 # Changelog
 
+## Unreleased
+
+- `storyhub up` starts Storybook, and `storyhub down` stops it. `up` first stops the
+  Storybook this repo already runs, from whichever checkout started it, then runs
+  `storybook dev` from the main checkout on 127.0.0.1. It finds the package with the
+  `.storybook` folder itself and keeps the last port unless you pass `--port`. `-d` runs
+  Storybook in the background and returns once it answers. Storybook's own options go after
+  `--`. A program that isn't one of the repo's Storybooks is never stopped: if it holds the
+  port, `up` stops before touching anything
+- Accept the hostnames in Storybook's `core.allowedHosts` on storyhub's routes too, so a name
+  you open Storybook under (one from `/etc/hosts`, say) needs listing in one place. Before,
+  Storybook served the page but storyhub refused its branch previews, branch indexes and MCP
+  endpoint with 403 unless the name was also in storyhub's own `allowedHosts`
+- `storyhub doctor` flags a script that runs `storybook dev --host 0.0.0.0` with no
+  `core.allowedHosts`, which lets anyone on your network open Storybook and use its MCP
+  server. It also prints the `storyhub up` command to replace the script with
+
+### Upgrading
+
+Do these in the package that runs Storybook (the one with `.storybook/`):
+
+1. Install the new version, exact, as before. For example
+   `yarn add --dev --exact storyhub@<version>` or `npm install -D -E storyhub@<version>`.
+2. Run `npx --no-install storyhub doctor` and fix what it marks ✗. Its `→` line names the
+   script that starts Storybook and the `storyhub up` command to use instead.
+3. Make that script run `storyhub up`, keeping the port. For example,
+   `"storybook": "storybook dev -p 61000 --host 0.0.0.0"` becomes
+   `"storybook": "storyhub up --port 61000"`. Drop `--host 0.0.0.0` unless other machines
+   must reach Storybook. If they must, keep it as `storyhub up --port 61000 --host 0.0.0.0`
+   and list the names they use in `core.allowedHosts`.
+4. If you open Storybook under a name other than localhost (an `/etc/hosts` line such as
+   `127.0.0.1 storyhub`, with no port), add it to `core: { allowedHosts: ['storyhub'] }` in
+   `.storybook/main.ts`, and take it out of storyhub's own `allowedHosts` option if it's there.
+5. Run the script, or `npx --no-install storyhub up --port <port> -d` for the background. It
+   stops the Storybook that is running now, including one that an older storyhub (0.8 or
+   later) started with `storybook dev`, and starts the new one. `storyhub list` shows where it
+   runs.
+
 ## 0.9.1 (2026-12-04)
 
-- Maintenance release.
+- The 0.9.0 changes below, published to npm (0.9.0 was tagged but its publish did not finish).
 
 ## 0.9.0 (2026-12-04)
 
-- Multi-agent fixes: per-branch previews, no lost joins on macOS, concurrent storyhub on
-
-## Unreleased
-
-  - Never lose a worktree or an edit to macOS dropping file events:
+- Never lose a worktree or an edit to macOS dropping file events:
   storyhub watches from a worker thread, which has an FSEvents stream of
   its own, and checks git metadata every second as a safety net. Before,
   a worktree that finished `git worktree add` while another watch was
   added or closed could stay unlisted until the next restart
-  - Send each edit only to the previews showing that branch (Vite): each
+- Send each edit only to the previews showing that branch (Vite): each
   branch loads its stories from a module of its own, and its story files
   take their own hot updates. Before, every save had every open preview
   fetch the shared stories module again. At 50 worktrees saving one at a
   time, saves reach the screen in 290 ms p95 (868 ms in 0.8.0) and the
   graph in 151 ms (407 ms); with 50 agents saving at once, in 3.3 s
   (20 s) and 0.6 s (4.2 s)
-  - Show a branch's first edit without reloading its preview: with Vite,
+- Show a branch's first edit without reloading its preview: with Vite,
   the modules whose imports moved arrive as a hot update and the preview
   takes the branch's new index in place
-  - Let `storyhub on` and `off` run in many worktrees at once: they wait
+- Let `storyhub on` and `off` run in many worktrees at once: they wait
   for a `.git/config` lock held by another one instead of failing (or,
   for `off`, adding an exclude instead of removing the include)
-  - Join new worktrees in the background, so a slow checkout doesn't hold
+- Join new worktrees in the background, so a slow checkout doesn't hold
   back edits in the rest, and skip worktrees git is still checking out
-  - Keep import resolutions that a new or removed file can't change,
+- Keep import resolutions that a new or removed file can't change,
   instead of dropping them all
-  - Add `STORYHUB_DEBUG=timing`, which logs where each refresh spent its
+- Add `STORYHUB_DEBUG=timing`, which logs where each refresh spent its
   time
 
 ## 0.8.0 (2026-12-04)

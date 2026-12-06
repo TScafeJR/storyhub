@@ -328,6 +328,11 @@ function suite(builder: 'vite' | 'webpack') {
             expect((await raw('/__storyhub/branches.json', { Host: 'evil.example' })).status).toBe(403);
             expect((await raw('/__storyhub/feat-button/iframe.html', { Host: 'evil.example' })).status).toBe(403);
             expect((await raw('/__storyhub/branches.json', {})).status).toBe(200);
+            // a hostname listed in Storybook's core.allowedHosts reaches storyhub's routes too
+            expect((await raw('/__storyhub/branches.json', { Host: `storyhub.test:${new URL(base).port}` })).status).toBe(200);
+            expect((await raw('/__storyhub/feat-button/iframe.html', { Host: 'storyhub.test' })).status).toBe(200);
+            expect((await raw('/storyhub/mcp', { ...json, Host: 'storyhub.test', Origin: 'http://storyhub.test' }, 'POST', rpc)).status).toBe(200);
+            expect((await raw('/storyhub/mcp', { ...json, Host: 'storyhub.test', Origin: 'https://evil.example' }, 'POST', rpc)).status).toBe(403);
             expect((await raw('/__storyhub/not-a-branch/iframe.html', {})).status).toBe(404);
             const redirect = await raw('/__storyhub/feat-button//evil.example/x', {});
             expect(redirect.status).toBe(302);

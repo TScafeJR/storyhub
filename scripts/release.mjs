@@ -282,7 +282,13 @@ if (type !== 'current') {
     const subjects = git('log', '--no-merges', '--format=%s', ...(lastTag ? [`${lastTag}..HEAD`] : []))
         .split('\n')
         .filter(s => s && !/^Release v\d/.test(s));
-    const entry = `## ${next} (${new Date().toISOString().slice(0, 10)})\n\n${subjects.map(s => `- ${s}`).join('\n') || '- Maintenance release.'}\n\n`;
+    const heading = `## ${next} (${new Date().toISOString().slice(0, 10)})`;
+    // notes written ahead under "## Unreleased" become this version's entry; otherwise draft one
+    // from the commit subjects (a new entry above an Unreleased section would bury those notes)
+    const unreleased = /^## Unreleased[ \t]*\n([\s\S]*?)(?=^## |(?![\s\S]))/m.exec(changelog);
+    const notes = unreleased?.[1].trim();
+    const entry = `${heading}\n\n${notes || subjects.map(s => `- ${s}`).join('\n') || '- Maintenance release.'}\n\n`;
+    if (unreleased) changelog = changelog.slice(0, unreleased.index) + changelog.slice(unreleased.index + unreleased[0].length);
     changelog = changelog.replace(/^# Changelog\s*/, `# Changelog\n\n${entry}`);
     step(`Changelog entry for ${next}`);
     console.log(entry.trimEnd().replace(/^/gm, '  '));

@@ -55,7 +55,25 @@ You can check the setup from that same package directory:
 npx --no-install storyhub doctor
 ```
 
-After that, start Storybook the way you always do (`npm run storybook`), usually from your main checkout. Whichever checkout runs it becomes the Common section, and `storyhub list` marks that one `★ hub` along with its URL. Nothing new shows up in the sidebar until you turn a branch on.
+## Start Storybook
+
+```sh
+npx --no-install storyhub up --port 6006       # in the foreground; Ctrl-C stops it
+npx --no-install storyhub up --port 6006 -d    # in the background; returns once Storybook answers
+npx --no-install storyhub down                 # stop it
+```
+
+`storyhub up` runs `storybook dev` for you. Run it from anywhere in the repo, in any worktree:
+
+- **It stops the Storybook this repo already runs first,** from whichever checkout started it, so you never end up with two. A program that isn't one of this repo's Storybooks is left alone. If it holds the port, `up` stops before touching anything.
+- **It starts from the main checkout,** whose stories become the Common section. Pass `--here` to use the checkout you're in. It finds the package with the `.storybook` folder itself. If several packages have one, it picks the one you're in or the one that registers storyhub; otherwise pass `--dir <package>`.
+- **It keeps the port.** Without `--port` it reuses the port the last Storybook ran on, else 6006.
+- **It listens on 127.0.0.1,** so only your machine can reach it. Pass `--host 0.0.0.0` only to share it on your network (see [Options](#options) for hostnames).
+- **`-d` runs Storybook in the background,** with `--ci --no-open`. The log goes to `.git/storyhub/storybook.log`.
+
+Storybook's own options go after `--`, as in `storyhub up --port 6006 -- --no-open`. A package script works too: `"storybook": "storyhub up --port 6006"`.
+
+Starting Storybook any other way (`npm run storybook`) still works. Whichever checkout runs it becomes the Common section, and `storyhub list` marks that one `★ hub` along with its URL. Nothing new shows up in the sidebar until you turn a branch on.
 
 ## Turn branches on
 
@@ -118,6 +136,9 @@ checkout, run `git fetch` and then `npx --no-install storyhub clean` to see what
 every worktree marked `remove` is finished, run `npx --no-install storyhub clean --yes`. It removes
 all of them, including clean worktrees with no commits yet that another agent may have just created,
 so if you are unsure about any of them, ask first.
+
+Don't run `storyhub up` or `storyhub down` unless you're asked to: they restart the Storybook everyone
+shares. `storyhub list` shows whether it is running and where.
 ```
 
 ## Connect MCP
@@ -186,18 +207,30 @@ addons: [
       branchesPosition: 'top',   // or 'bottom' to keep Storybook's default order
       commonLabel: 'Common',     // heading for the main checkout's stories
       upstreamMcp: '/mcp',       // addon-mcp endpoint to pass through, or false to turn that off
-      allowedHosts: ['dev.box'], // extra hostnames that may reach storyhub's routes (see below)
+      allowedHosts: ['dev.box'], // hostnames for storyhub's routes only; Storybook's core.allowedHosts also counts (see below)
     },
   },
 ],
 ```
 
-storyhub's routes (`/storyhub/mcp` and `/__storyhub/*`) only answer requests addressed to an IP address, `localhost` or a `*.localhost` name, and they refuse requests sent by pages on other sites. That way a web page you happen to visit can't reach them through your browser. If you open Storybook under a different hostname, for example with `--host` on a shared machine, add it to `allowedHosts`. An entry that starts with `.` also allows its subdomains, and `true` turns the check off. The name you pass to Storybook's `--host` is allowed automatically.
+storyhub's routes (`/storyhub/mcp` and `/__storyhub/*`) only answer requests addressed to an IP address, `localhost` or a `*.localhost` name, and they refuse requests sent by pages on other sites. That way a web page you happen to visit can't reach them through your browser.
+
+To open Storybook under another name, list it in Storybook's own `core.allowedHosts` in `.storybook/main.ts`. Storybook checks every request against that list, and storyhub accepts the names on it too:
+
+```ts
+core: { allowedHosts: ['storyhub'] }, // with "127.0.0.1 storyhub" in /etc/hosts, open http://storyhub:6006
+```
+
+`/etc/hosts` maps names to addresses only, so the port stays in the URL. A `*.localhost` name such as `http://storyhub.localhost:6006` needs neither a hosts entry nor `allowedHosts`, because Chrome and Firefox always send `*.localhost` to your own machine. storyhub's `allowedHosts` option adds names for storyhub's routes alone. In either list, an entry that starts with `.` also allows its subdomains and `true` turns the check off. The name you pass to `--host` is allowed automatically.
+
+Leave out `--host 0.0.0.0` unless other machines need to reach your Storybook. With it, and no `core.allowedHosts`, Storybook listens on every network interface and accepts any hostname. Anyone on your network can then read your source files and write story files through its MCP server.
 
 ## CLI reference
 
 | Command | What it does |
 | --- | --- |
+| `storyhub up [--port <n>] [--host <host>] [-d] [--dir <package>] [-c <config dir>] [--here] [-- <storybook options>]` | Stop this repo's running Storybook and start one from the main checkout. `-d` runs it in the background. |
+| `storyhub down` | Stop the Storybooks this repo is running. |
 | `storyhub on [target...]` | Show worktrees. No target means the worktree you are in. |
 | `storyhub off [target...]` | Hide worktrees. |
 | `storyhub list [--json]` | List every worktree and whether it is on. |
