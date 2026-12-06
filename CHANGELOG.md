@@ -2,7 +2,13 @@
 
 ## 0.10.1 (2026-12-06)
 
-- clear stale include patterns (#1)
+- Clear out branches saved with `storyhub on` after their worktree was removed with plain
+  `git worktree remove` ([#1](https://github.com/TScafeJR/storyhub/issues/1)). Before, nothing
+  could remove them, so they piled up, and a later worktree of the same name came up on by
+  itself. `storyhub off <branch>` now forgets one. `storyhub clean` lists them and, with
+  `--yes`, removes those whose branch is merged or gone; one with unmerged commits is kept, and
+  globs are never touched. `storyhub list` marks them `(no worktree)` and `storyhub doctor`
+  warns about them
 
 ## 0.10.0 (2026-12-06)
 
@@ -17,13 +23,6 @@
   you open Storybook under (one from `/etc/hosts`, say) needs listing in one place. Before,
   Storybook served the page but storyhub refused its branch previews, branch indexes and MCP
   endpoint with 403 unless the name was also in storyhub's own `allowedHosts`
-- Clear out branches saved with `storyhub on` after their worktree was removed with plain
-  `git worktree remove` ([#1](https://github.com/TScafeJR/storyhub/issues/1)). Before, nothing
-  could remove them, so they piled up, and a later worktree of the same name came up on by
-  itself. `storyhub off <branch>` now forgets one. `storyhub clean` lists them and, with
-  `--yes`, removes those whose branch is merged or gone; one with unmerged commits is kept, and
-  globs are never touched. `storyhub list` marks them `(no worktree)` and `storyhub doctor`
-  warns about them
 - `storyhub doctor` flags a script that runs `storybook dev --host 0.0.0.0` with no
   `core.allowedHosts`, which lets anyone on your network open Storybook and use its MCP
   server. It also prints the `storyhub up` command to replace the script with
