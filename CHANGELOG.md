@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.10.0 (2026-12-06)
 
 - `storyhub up` starts Storybook, and `storyhub down` stops it. `up` first stops the
   Storybook this repo already runs, from whichever checkout started it, then runs
