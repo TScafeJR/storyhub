@@ -2,11 +2,11 @@
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, openSync, readFileSync } from 'node:fs';
 import { basename, isAbsolute, join, relative, resolve } from 'node:path';
-import { type CleanCandidate, findCleanupCandidates, removeWorktrees } from './core/clean.js';
+import { type CleanCandidate, findCleanupCandidates, removeStalePatterns, removeWorktrees } from './core/clean.js';
 import { classifyDrift, mergeBase, workingChanges } from './core/diff.js';
 import { git, gitTry } from './core/git.js';
 import { realpath } from './core/paths.js';
-import { EXCLUDE_KEY, INCLUDE_KEY, isSelected, matches, readSelection, setSelected } from './core/selection.js';
+import { EXCLUDE_KEY, INCLUDE_KEY, isSelected, matches, readSelection, setSelected, unmatchedPatterns } from './core/selection.js';
 import { gitCommonDir, listServers, type ServerRecord } from './core/servers.js';
 import type { Worktree } from './core/types.js';
 import { findStorybookPackage, isStorybookProcess, mainFileIn, portInUse, portOf, stopServers, storybookBin, until, waitForPortFree } from './core/up.js';
@@ -28,7 +28,8 @@ Running Storybook:
 Choosing branches (opt-in; stored in this repo's local git config, never committed):
   storyhub on [target...]     Show worktrees in Storybook. No target = the worktree you are in.
                               Any checkout can run Storybook; list marks it ★ hub.
-  storyhub off [target...]    Hide them again. No target = the worktree you are in.
+  storyhub off [target...]    Hide them again. No target = the worktree you are in. A branch
+                              saved with on whose worktree is gone is forgotten.
   storyhub list [--json]      Every worktree and whether it is on.
       A target is a branch (feat/login), a worktree id or directory name, a path, or a glob
       ('feat/*'). A glob is saved as a pattern, so future worktrees that match are on too.
@@ -36,7 +37,9 @@ Choosing branches (opt-in; stored in this repo's local git config, never committ
 Cleaning up:
   storyhub clean [--base <ref>] [--older-than <days>] [--delete-branches] [--yes] [--json]
       Lists worktrees whose branches are merged (or squash-merged) into the base, or older than
-      --older-than days. Nothing is removed without --yes; worktrees with uncommitted changes,
+      --older-than days, and branches saved with storyhub on whose worktrees are gone (merged
+      or deleted ones; a branch with unmerged commits keeps its entry). Nothing is removed
+      without --yes; worktrees with uncommitted changes,
       locked ones and detached HEADs with unmerged commits are always kept. --delete-branches
       also deletes merged branches with git branch -d.
       Agents: run this whenever a branch you worked on merges. From the main checkout, git fetch,
@@ -123,8 +126,14 @@ async function toggle(on: boolean) {
                 // allow opting in a branch before its worktree exists
                 await git(main, ['config', '--add', INCLUDE_KEY, target]);
                 console.log(`on   ${target} (no worktree yet; it will show up once one exists)`);
+                continue;
+            }
+            // its worktree was removed with plain git: forget the branch, so a later worktree of
+            // the same name doesn't come up on without anyone asking
+            if ((await gitTry(main, ['config', '--unset-all', INCLUDE_KEY, `^${target.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`])) !== null) {
+                console.log(`off  ${target}  (no worktree; pattern removed)`);
             } else {
-                console.error(`storyhub: no worktree matches "${target}". See storyhub list.`);
+                console.error(`storyhub: no worktree or saved pattern matches "${target}". See storyhub list.`);
                 process.exitCode = 1;
             }
             continue;
@@ -135,6 +144,9 @@ async function toggle(on: boolean) {
         }
     }
 }
+
+/** Patterns for the list's patterns: line, marking those that match no worktree. */
+const showPatterns = (patterns: string[], gone: string[]) => patterns.map(p => (gone.includes(p) ? `${p} (no worktree)` : p)).join(', ');
 
 async function list() {
     const { main, worktrees, servers } = await repoWorktrees();
@@ -154,14 +166,18 @@ async function list() {
             };
         })
     );
-    if (has('--json')) return console.log(JSON.stringify({ mode: sel.mode, include: sel.include, exclude: sel.exclude, servers, worktrees: rows }, null, 2));
+    const unmatched = unmatchedPatterns(sel, worktrees);
+    if (has('--json')) return console.log(JSON.stringify({ mode: sel.mode, include: sel.include, exclude: sel.exclude, unmatched, servers, worktrees: rows }, null, 2));
     for (const r of rows) {
         const mark = r.storybook ? '★ hub ' : r.on ? '● on  ' : '○ off ';
         console.log(`${mark}  ${(r.branch ?? '(detached)').padEnd(40)}  ${(r.lastCommit ?? '').padEnd(16)}  ${r.path}${r.main ? '  (main checkout)' : ''}`);
     }
     if (servers.length) for (const s of servers) console.log(`\n★ Storybook is running from ${s.root} at ${s.url}; its stories are the Common section.`);
     else console.log('\nStorybook is not running. Whichever checkout you start it from becomes the Common section.');
-    if (sel.include.length || sel.exclude.length) console.log(`\npatterns: include [${sel.include.join(', ')}]  exclude [${sel.exclude.join(', ')}]`);
+    if (sel.include.length || sel.exclude.length) {
+        console.log(`\npatterns: include [${showPatterns(sel.include, unmatched.include)}]  exclude [${showPatterns(sel.exclude, unmatched.exclude)}]`);
+        if (unmatched.include.length || unmatched.exclude.length) console.log('Patterns marked (no worktree) were left by a git worktree remove: storyhub clean removes them, or storyhub off <branch> one.');
+    }
     if (!rows.some(r => r.on)) console.log('\nNothing is on yet. Inside a worktree run `storyhub on`, or `storyhub on <branch>`.');
 }
 
@@ -172,19 +188,29 @@ async function clean() {
     // stderr, so stdout stays the report (and stays valid JSON with --json, which prints no progress)
     const onProgress = has('--json') ? undefined : (c: CleanCandidate, i: number, total: number) => console.error(`Removing ${i + 1}/${total}: ${c.branch ?? '(detached)'}  ${c.path}`);
     const result = yes ? await removeWorktrees(process.cwd(), report.candidates, { deleteBranches: has('--delete-branches'), onProgress }) : null;
-    if (has('--json')) return console.log(JSON.stringify({ ...report, result }, null, 2));
+    const removedPatterns = yes ? await removeStalePatterns(process.cwd(), report.patterns) : null;
+    if (has('--json')) return console.log(JSON.stringify({ ...report, result: result && { ...result, removedPatterns } }, null, 2));
     const removable = report.candidates.filter(c => c.removable);
+    const removablePatterns = report.patterns.filter(p => p.removable);
     console.log(`Base: ${report.base}`);
     for (const c of report.candidates.filter(x => x.reasons.length)) {
         const verdict = c.removable ? (yes ? (result!.removed.includes(c.path) ? 'removed' : 'kept   ') : 'remove ') : 'keep   ';
         console.log(`  ${verdict}  ${c.branch ?? '(detached)'}  ${c.path}\n           ${[...c.reasons, ...c.blockers.map(b => `blocked: ${b}`)].join('; ')}`);
     }
+    for (const p of report.patterns) {
+        const verdict = p.removable ? (yes ? 'removed' : 'remove ') : 'keep   ';
+        console.log(`  ${verdict}  ${p.key === INCLUDE_KEY ? 'include' : 'exclude'} pattern ${p.pattern}\n           ${p.reason}`);
+    }
     if (report.prunable.length) console.log(`  ${yes ? 'pruned ' : 'prune  '}  ${report.prunable.length} worktree record(s) whose directory is gone`);
     for (const k of result?.kept ?? []) console.log(`  note: ${k.path}: ${k.error}`);
     if (result?.deletingInBackground) console.log(`  deleting node_modules of ${result.deletingInBackground} worktree(s) in the background`);
     if (result?.deletedBranches.length) console.log(`  deleted branches: ${result.deletedBranches.join(', ')}`);
-    if (!removable.length && !report.prunable.length) console.log('  Nothing to clean.');
-    else if (!yes) console.log(`\nDry run. Re-run with --yes to remove ${removable.length} worktree(s)${has('--delete-branches') ? ' and delete their merged branches' : ''}.`);
+    if (!removable.length && !report.prunable.length && !removablePatterns.length) console.log('  Nothing to clean.');
+    else if (!yes) {
+        const worktreesPart = `${removable.length} worktree(s)${has('--delete-branches') ? ' and delete their merged branches' : ''}`;
+        const what = removablePatterns.length ? `${removable.length ? `${worktreesPart} and ` : ''}${removablePatterns.length} saved pattern(s)` : worktreesPart;
+        console.log(`\nDry run. Re-run with --yes to remove ${what}.`);
+    }
 }
 
 async function status() {
@@ -343,6 +369,7 @@ async function up() {
 
 async function doctor() {
     const checks: Array<[string, boolean, string]> = [];
+    const warnings: string[] = [];
     const cwd = process.cwd();
     checks.push(['storyhub', true, version]);
     let root = '';
@@ -358,6 +385,9 @@ async function doctor() {
         const on = worktrees.filter(w => isSelected(w, sel)).length;
         checks.push(['storybook running', true, servers.length ? servers.map(s => `${s.url} from ${s.root}`).join('; ') : 'not running (informational)']);
         checks.push(['other worktrees', worktrees.length > 1, worktrees.length > 1 ? `${worktrees.length - 1} found, ${on} on` : 'none yet; `git worktree add ../my-feature -b my-feature`']);
+        const unmatched = unmatchedPatterns(sel, worktrees);
+        const gone = [...unmatched.include, ...unmatched.exclude];
+        if (gone.length) warnings.push(`${gone.length} saved pattern(s) match no worktree: ${gone.join(', ')}. A worktree removed with git worktree remove leaves its branch saved, and a later worktree of that name comes up on by itself. storyhub clean shows them and clean --yes removes them; storyhub off <branch> removes one.`);
     }
     const { createRequire } = await import('node:module');
     const req = createRequire(`${cwd}/`);
@@ -395,6 +425,7 @@ async function doctor() {
         tips.push(`"${script}" can be \`storyhub up${port ? ` --port ${port}` : ''}\`: it stops the Storybook already running for this repo first, from any checkout, and starts this one on 127.0.0.1.`);
     }
     for (const [name, ok, detail] of checks) console.log(`${ok ? '✓' : '✗'} ${name}: ${detail}`);
+    for (const w of warnings) console.log(`! ${w}`);
     for (const tip of tips) console.log(`→ ${tip}`);
     if (checks.some(c => !c[1])) process.exitCode = 1;
 }

@@ -1,7 +1,8 @@
 import { existsSync } from 'node:fs';
+import { basename } from 'node:path';
 import { git, gitTry } from './git.js';
-import { realpath } from './paths.js';
-import { EXCLUDE_KEY, INCLUDE_KEY, readSelection, unsetExact } from './selection.js';
+import { realpath, sanitizeId } from './paths.js';
+import { EXCLUDE_KEY, INCLUDE_KEY, readSelection, unmatchedPatterns, unsetExact } from './selection.js';
 import { gitCommonDir, listServers } from './servers.js';
 import { type Batch, doom, ignoredNodeModules, putBack, recover, setAside, sweep, trashDir } from './trash.js';
 import { parseWorktreeList } from './worktrees.js';
@@ -22,6 +23,20 @@ export interface CleanCandidate {
     reasons: string[];
     /** Why it must stay even though it has reasons (uncommitted work, locked, unique commits). */
     blockers: string[];
+    removable: boolean;
+}
+
+/**
+ * A branch name saved in local git config (`storyhub on`) that no worktree matches any more, as
+ * when the worktree was removed with plain `git worktree remove`. Left there, it piles up and
+ * switches on a later worktree of the same name without anyone asking.
+ */
+export interface StalePattern {
+    key: typeof INCLUDE_KEY | typeof EXCLUDE_KEY;
+    pattern: string;
+    /** Why it can go, or why it stays. */
+    reason: string;
+    /** False while a branch of that name has work not in the base: its worktree may come back. */
     removable: boolean;
 }
 
@@ -63,7 +78,57 @@ async function lastCommit(root: string, rev: string) {
     return { date, subject, ageDays: Math.floor((Date.now() - Date.parse(date)) / 86_400_000) };
 }
 
-export async function findCleanupCandidates(cwd: string, opts: CleanOptions = {}): Promise<{ base: string; candidates: CleanCandidate[]; prunable: string[] }> {
+/**
+ * Why `head` counts as merged into `base`, or null. `mainline` holds the base's first-parent
+ * commits: a head on it never diverged (an idle branch or a detached checkout of the base).
+ */
+async function mergedReason(main: string, base: string, head: string, mainline: Set<string>): Promise<string | null> {
+    if ((await gitTry(main, ['merge-base', '--is-ancestor', head, base])) !== null) return mainline.has(head) ? `no commits of its own (sits on ${base})` : `merged into ${base}`;
+    const mb = (await gitTry(main, ['merge-base', base, head]))?.trim();
+    if (!mb) return null;
+    const files = (await git(main, ['diff', '--name-only', '-z', mb, head])).split('\0').filter(Boolean);
+    // every file the branch changed already matches the base: squash- or rebase-merged
+    if (files.length && (await gitTry(main, ['diff', '--quiet', base, head, '--', ...files])) !== null) return `changes already in ${base} (squash/rebase merged)`;
+    return null;
+}
+
+/**
+ * Exact (non-glob) patterns in local git config that match no worktree. Globs are meant for
+ * worktrees to come, so they are never stale. A pattern naming a branch that still has commits
+ * not in the base is kept: its worktree may be added again.
+ */
+async function findStalePatterns(main: string, base: string, mainline: Set<string>, worktrees: Array<{ path: string; branch: string | null }>): Promise<StalePattern[]> {
+    // git may list a path through a symlink that `storyhub on` saved resolved: match either
+    const present = worktrees.flatMap(w => [...new Set([w.path, realpath(w.path)])].map(path => ({ id: sanitizeId(w.branch ?? basename(path)), path, head: '', branch: w.branch, isHub: false })));
+    const unmatched = unmatchedPatterns(await readSelection(main), present);
+    const out: StalePattern[] = [];
+    for (const [key, patterns] of [[INCLUDE_KEY, unmatched.include], [EXCLUDE_KEY, unmatched.exclude]] as const) {
+        for (const pattern of patterns) {
+            const head = (await gitTry(main, ['rev-parse', '--verify', '--quiet', `refs/heads/${pattern}^{commit}`]))?.trim();
+            if (!head) {
+                out.push({ key, pattern, reason: 'no worktree and no branch of that name', removable: true });
+                continue;
+            }
+            const merged = await mergedReason(main, base, head, mainline);
+            out.push(
+                merged
+                    ? { key, pattern, reason: `no worktree; branch ${pattern}: ${merged}`, removable: true }
+                    : { key, pattern, reason: `no worktree, but branch ${pattern} has commits not in ${base}; storyhub off ${pattern} removes it`, removable: false }
+            );
+        }
+    }
+    return out;
+}
+
+/** Unsets the removable stale patterns from local git config. Returns those removed. */
+export async function removeStalePatterns(cwd: string, patterns: StalePattern[]): Promise<StalePattern[]> {
+    const main = parseWorktreeList(await git(cwd, ['worktree', 'list', '--porcelain']))[0]?.path ?? cwd;
+    const removable = patterns.filter(p => p.removable);
+    for (const p of removable) await unsetExact(main, p.key, [p.pattern]);
+    return removable;
+}
+
+export async function findCleanupCandidates(cwd: string, opts: CleanOptions = {}): Promise<{ base: string; candidates: CleanCandidate[]; prunable: string[]; patterns: StalePattern[] }> {
     const entries = parseWorktreeList(await git(cwd, ['worktree', 'list', '--porcelain']));
     const main = entries[0]?.path ?? cwd; // git lists the main working tree first
     const base = opts.base ?? (await defaultBase(main));
@@ -86,30 +151,24 @@ export async function findCleanupCandidates(cwd: string, opts: CleanOptions = {}
         const blockers: string[] = [];
         const commit = await lastCommit(main, e.head);
 
-        const ancestor = (await gitTry(main, ['merge-base', '--is-ancestor', e.head, base])) !== null;
-        if (ancestor) {
-            reasons.push(mainline.has(e.head) ? `no commits of its own (sits on ${base})` : `merged into ${base}`);
-        } else {
-            const mb = (await gitTry(main, ['merge-base', base, e.head]))?.trim();
-            if (mb) {
-                const files = (await git(main, ['diff', '--name-only', '-z', mb, e.head])).split('\0').filter(Boolean);
-                // every file the branch changed already matches the base: squash- or rebase-merged
-                if (files.length && (await gitTry(main, ['diff', '--quiet', base, e.head, '--', ...files])) !== null) reasons.push(`changes already in ${base} (squash/rebase merged)`);
-            }
-        }
+        const merged = await mergedReason(main, base, e.head, mainline);
+        if (merged) reasons.push(merged);
         if (opts.olderThanDays !== undefined && commit && commit.ageDays >= opts.olderThanDays) reasons.push(`last commit ${commit.ageDays} days ago`);
 
         const dirty = (await gitTry(e.path, ['status', '--porcelain']))?.trim();
         if (dirty) blockers.push(`uncommitted changes (${dirty.split('\n').length} path(s))`);
         if (e.locked) blockers.push('locked (git worktree unlock to allow removal)');
         if (running.has(realpath(e.path))) blockers.push(`Storybook is running from it (${running.get(realpath(e.path))})`);
-        if (!e.branch && !ancestor && !reasons.some(r => r.startsWith('changes already'))) {
+        if (!e.branch && !merged) {
             // a detached HEAD's commits are only reachable from the worktree itself
             if ((await git(main, ['rev-list', '--count', e.head, `^${base}`])).trim() !== '0') blockers.push('detached HEAD with commits not in the base');
         }
         return { path: e.path, branch: e.branch, head: e.head, lastCommit: commit, reasons, blockers, removable: reasons.length > 0 && blockers.length === 0 };
     });
-    return { base, candidates, prunable };
+    // a worktree git is still checking out counts as there; one whose directory is gone does not
+    const worktrees = entries.filter(e => !e.bare && (e.initializing || (!e.prunable && existsSync(e.path))));
+    const patterns = await findStalePatterns(main, base, mainline, worktrees);
+    return { base, candidates, prunable, patterns };
 }
 
 export interface CleanResult {

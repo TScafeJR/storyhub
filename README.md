@@ -99,6 +99,8 @@ The `--no-install` flag makes npx use the copy installed in your project and fai
 
 Your selection lives in the repo's local `.git/config` as `storyhub.include` and `storyhub.exclude` entries. That means it's never committed, and every worktree of the repo sees the same selection.
 
+A branch you switched on stays saved after you remove its worktree with plain `git worktree remove`, and a later worktree with the same branch name would come up on by itself. `storyhub list` marks such entries `(no worktree)`. `storyhub off <branch>` forgets one, and `storyhub clean --yes` removes them all, except a branch that still has commits not in the base. `storyhub clean --yes` also removes the entries of the worktrees it removes itself.
+
 ## Tailwind
 
 Tailwind builds its CSS from the class names it finds in your source files. The stylesheet Storybook loads belongs to your main checkout, so left alone, Tailwind only scans that checkout, and a class that appears only in a branch never gets generated. The branch's stories would then render without it. storyhub points Tailwind at your worktrees as well, and how it does that depends on your Tailwind version.
@@ -190,7 +192,9 @@ A worktree counts as a candidate when its branch is merged into the base (`origi
 - locked worktrees
 - detached HEADs with commits that are not in the base
 
-Removal uses `git worktree remove` without `--force`, and branch deletion uses `git branch -d`, so git itself refuses anything that would lose work. Deleting `node_modules` is the slow part of removing a worktree, so storyhub moves the ignored ones into the repo's `.git/storyhub/trash` first and deletes them in the background once git has removed the worktree. If git refuses, they go back where they were. Removed worktrees also come off the opt-in list. Pass `--base <ref>` to compare against a different branch, or `--json` for scripts.
+Removal uses `git worktree remove` without `--force`, and branch deletion uses `git branch -d`, so git itself refuses anything that would lose work. Deleting `node_modules` is the slow part of removing a worktree, so storyhub moves the ignored ones into the repo's `.git/storyhub/trash` first and deletes them in the background once git has removed the worktree. If git refuses, they go back where they were. Removed worktrees also come off the opt-in list.
+
+`clean` also lists the branches saved with `storyhub on` whose worktree is gone, which is what plain `git worktree remove` leaves behind. With `--yes` it removes those whose branch is merged or no longer exists. A saved branch that still has commits not in the base is kept, since its worktree may come back; `storyhub off <branch>` removes it. Globs such as `'feat/*'` are meant for worktrees to come, so they are never touched. This also removes a branch you switched on before creating its worktree, if that branch doesn't exist yet or has no commits of its own. Pass `--base <ref>` to compare against a different branch, or `--json` for scripts.
 
 ## Options
 
@@ -232,7 +236,7 @@ Leave out `--host 0.0.0.0` unless other machines need to reach your Storybook. W
 | `storyhub up [--port <n>] [--host <host>] [-d] [--dir <package>] [-c <config dir>] [--here] [-- <storybook options>]` | Stop this repo's running Storybook and start one from the main checkout. `-d` runs it in the background. |
 | `storyhub down` | Stop the Storybooks this repo is running. |
 | `storyhub on [target...]` | Show worktrees. No target means the worktree you are in. |
-| `storyhub off [target...]` | Hide worktrees. |
+| `storyhub off [target...]` | Hide worktrees, or forget a saved branch whose worktree is gone. |
 | `storyhub list [--json]` | List every worktree and whether it is on. |
 | `storyhub clean [--base <ref>] [--older-than <days>] [--delete-branches] [--yes] [--json]` | Find and remove merged or idle worktrees. Dry run unless `--yes`. |
 | `storyhub status [--url <storybook url>] [--json]` | Affected stories and drift per branch, from the running Storybook (found automatically; `--url` overrides). |

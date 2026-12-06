@@ -198,7 +198,7 @@ describe('storyhub clean', () => {
         const { path } = report.candidates.find(x => x.branch === 'feat-button')!;
         runGit(c.hub, 'config', '--add', 'storyhub.include', path);
         runGit(c.hub, 'config', '--add', 'storyhub.exclude', 'feat-button');
-        runGit(c.hub, 'config', '--add', 'storyhub.exclude', 'feat-button-2');
+        runGit(c.hub, 'config', '--add', 'storyhub.exclude', 'feat-button-*');
 
         const run = cli(c.hub, 'clean', '--yes', '--json');
         expect(run.err).toBe('');
@@ -206,6 +206,77 @@ describe('storyhub clean', () => {
         const sel = await readSelection(c.hub);
         expect(sel.include).not.toContain('feat-button');
         expect(sel.include).not.toContain(path);
-        expect(sel.exclude).toEqual(['feat-button-2']);
+        expect(sel.exclude).toEqual(['feat-button-*']);
+    });
+});
+
+const include = async (root: string) => (await readSelection(root)).include;
+
+describe('saved patterns whose worktree is gone (issue #1)', () => {
+    let c: Fixture;
+    // a worktree switched on, then removed with plain git, as after a merge
+    const addAndRemove = (branch: string, commit = false) => {
+        const dir = join(c.dir, branch.replace(/\//g, '-'));
+        runGit(c.hub, 'worktree', 'add', '-q', '-b', branch, dir);
+        if (commit) runGit(dir, 'commit', '-q', '--allow-empty', '-m', `work on ${branch}`);
+        expect(cli(c.hub, 'on', branch).code).toBe(0);
+        runGit(c.hub, 'worktree', 'remove', dir);
+    };
+    beforeAll(() => {
+        c = makeFixture({ install: false });
+    });
+
+    it('storyhub off removes the pattern, and fails only when nothing matches', async () => {
+        addAndRemove('feat/example');
+        expect(await include(c.hub)).toContain('feat/example');
+        const off = cli(c.hub, 'off', 'feat/example');
+        expect(off).toMatchObject({ code: 0, err: '' });
+        expect(off.out).toContain('off  feat/example  (no worktree; pattern removed)');
+        expect(await include(c.hub)).not.toContain('feat/example');
+        const again = cli(c.hub, 'off', 'feat/example');
+        expect(again.code).toBe(1);
+        expect(again.err).toContain('no worktree or saved pattern matches "feat/example"');
+    });
+
+    it('list and doctor point them out', () => {
+        addAndRemove('feat/listed');
+        runGit(c.hub, 'config', '--add', 'storyhub.include', 'later/*');
+        const l = cli(c.hub, 'list');
+        expect(l.out).toMatch(/patterns: include \[.*feat\/listed \(no worktree\).*\]/);
+        expect(l.out).not.toContain('later/* (no worktree)');
+        expect((JSON.parse(cli(c.hub, 'list', '--json').out) as { unmatched: { include: string[] } }).unmatched.include).toEqual(['feat/listed']);
+        expect(cli(c.hub, 'doctor').out).toMatch(/^! 1 saved pattern\(s\) match no worktree: feat\/listed\./m);
+        expect(cli(c.hub, 'off', 'feat/listed').code).toBe(0);
+    });
+
+    it('storyhub clean removes those for merged or deleted branches, and keeps unmerged work and globs', async () => {
+        addAndRemove('feat/merged', true);
+        runGit(c.hub, 'merge', '-q', '--no-ff', '-m', 'merge feat/merged', 'feat/merged');
+        addAndRemove('feat/deleted');
+        runGit(c.hub, 'branch', '-q', '-D', 'feat/deleted');
+        addAndRemove('feat/unmerged', true);
+        const before = await include(c.hub);
+
+        const report = await findCleanupCandidates(c.hub);
+        const by = (p: string) => report.patterns.find(x => x.pattern === p);
+        expect(by('feat/merged')).toMatchObject({ removable: true, reason: 'no worktree; branch feat/merged: merged into main' });
+        expect(by('feat/deleted')).toMatchObject({ removable: true, reason: 'no worktree and no branch of that name' });
+        expect(by('feat/unmerged')?.removable).toBe(false);
+        expect(by('later/*')).toBeUndefined();
+        // patterns of worktrees that are still there are never stale
+        expect(report.patterns.map(p => p.pattern).sort()).toEqual(['feat/deleted', 'feat/merged', 'feat/unmerged']);
+
+        const dry = cli(c.hub, 'clean');
+        expect(dry.out).toContain('remove   include pattern feat/merged');
+        expect(dry.out).toContain('keep     include pattern feat/unmerged\n           no worktree, but branch feat/unmerged has commits not in main; storyhub off feat/unmerged removes it');
+        expect(dry.out).toContain('2 saved pattern(s)');
+        expect(await include(c.hub)).toEqual(before);
+
+        const run = cli(c.hub, 'clean', '--yes');
+        expect(run.code).toBe(0);
+        expect(run.out).toContain('removed  include pattern feat/deleted');
+        expect(await include(c.hub)).toEqual(before.filter(p => p !== 'feat/merged' && p !== 'feat/deleted'));
+        expect(await include(c.hub)).toEqual(expect.arrayContaining(['feat/unmerged', 'later/*']));
+        expect(cli(c.hub, 'clean').out).not.toContain('remove   include pattern');
     });
 });

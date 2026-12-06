@@ -59,6 +59,16 @@ export function isSelected(wt: Worktree, sel: Selection): boolean {
     return sel.mode === 'all' || sel.include.some(p => matches(wt, p));
 }
 
+/**
+ * Exact patterns (no `*`) that match none of `worktrees`: usually a branch whose worktree was
+ * removed with plain `git worktree remove` after `storyhub on`. Globs are meant for worktrees to
+ * come, so they never count.
+ */
+export function unmatchedPatterns(sel: Pick<Selection, 'include' | 'exclude'>, worktrees: Worktree[]): { include: string[]; exclude: string[] } {
+    const unmatched = (patterns: string[]) => [...new Set(patterns.filter(p => !p.includes('*') && !worktrees.some(w => matches(w, p))))];
+    return { include: unmatched(sel.include), exclude: unmatched(sel.exclude) };
+}
+
 /** The value written to git config for a worktree: its branch, or its path when detached. */
 export const selectionValue = (wt: Worktree): string => wt.branch ?? wt.path;
 
